@@ -352,6 +352,15 @@ impl YurisSession {
         if view.is_null() || width == 0 || height == 0 {
             return Err("no view or an empty size".into());
         }
+        // Draw the game at about the view's resolution so text stays sharp:
+        // the smallest whole multiple of the game size that covers the fitted
+        // frame, at most 3.
+        let (sw, sh) = (self.screen.0.max(1) as f32, self.screen.1.max(1) as f32);
+        let fit = (width as f32 / sw).min(height as f32 / sh);
+        let scale = (fit - 0.05).ceil().clamp(1.0, 3.0) as u32;
+        if scale != self.engine.render_scale() {
+            self.engine.set_render_scale(scale);
+        }
         match self.presenter.as_mut() {
             Some(p) if p.view == view => p.resize(width, height),
             _ => {

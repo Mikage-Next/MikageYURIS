@@ -14,6 +14,9 @@
 //!   --key NAME@F          press KEY_NAME at frame F (ENTER, ESCAPE, CTRL...)
 //!   --every X,Y@F/S       left click at F, F+S, F+2S... until the end
 //!   --shot PATH@F         screenshot after frame F (repeatable)
+//!   --fullshot PATH@F     screenshot at the full render-scaled size
+//!   --scale N             render scale (texture pixels per game pixel)
+//!   --rescale N@F         change the render scale at frame F
 //! ```
 
 use std::path::PathBuf;
@@ -27,6 +30,8 @@ enum Act {
     Click(i64, i64, &'static str),
     Key(String),
     Shot(PathBuf),
+    FullShot(PathBuf),
+    Rescale(u32),
 }
 
 fn at(spec: &str) -> (&str, u64) {
@@ -48,6 +53,7 @@ fn main() {
     let mut launcher: Option<PathBuf> = None;
     let mut font: Option<PathBuf> = None;
     let mut save: Option<PathBuf> = None;
+    let mut scale = 1u32;
     let mut acts: Vec<(u64, Act)> = Vec::new();
     let mut every: Vec<(i64, i64, u64, u64)> = Vec::new();
     let mut i = 1;
@@ -62,6 +68,7 @@ fn main() {
             "--launcher" => launcher = Some(value.into()),
             "--font" => font = Some(value.into()),
             "--save" => save = Some(value.into()),
+            "--scale" => scale = value.parse().expect("scale"),
             "--click" | "--rclick" => {
                 let (p, f) = at(&value);
                 let (x, y) = xy(p);
@@ -82,6 +89,14 @@ fn main() {
                 let (p, f) = at(&value);
                 acts.push((f, Act::Shot(p.into())));
             }
+            "--rescale" => {
+                let (n, f) = at(&value);
+                acts.push((f, Act::Rescale(n.parse().expect("rescale"))));
+            }
+            "--fullshot" => {
+                let (p, f) = at(&value);
+                acts.push((f, Act::FullShot(p.into())));
+            }
             other => panic!("unknown option {other}"),
         }
         i += 2;
@@ -97,6 +112,7 @@ fn main() {
         backend,
         save_root: Some(save),
         patch: PatchSelection::new(patch),
+        render_scale: scale,
         ..EngineOptions::default()
     };
     if let Some(path) = font {
@@ -137,7 +153,8 @@ fn main() {
                     engine.set_input(key, true);
                     release.push((frame + 3, key.clone()));
                 }
-                Act::Shot(_) => {}
+                Act::Rescale(n) => engine.set_render_scale(*n),
+                Act::Shot(_) | Act::FullShot(_) => {}
             }
         }
         engine.tick().expect("tick");
@@ -146,6 +163,12 @@ fn main() {
             break;
         }
         for (_, act) in acts.iter().filter(|(f, _)| *f == frame) {
+            if let Act::FullShot(path) = act {
+                match engine.write_png_full(path) {
+                    Ok(_) => println!("frame {frame}: {}", path.display()),
+                    Err(e) => println!("frame {frame}: no shot: {e}"),
+                }
+            }
             if let Act::Shot(path) = act {
                 engine.refresh_screen_surface().expect("read back");
                 match engine.write_png(path) {

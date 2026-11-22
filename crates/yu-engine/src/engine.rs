@@ -285,6 +285,9 @@ pub struct EngineOptions {
     /// 才懒加载)。`fontdb` 枚举在本机实测 ~130ms,预热可消除“第一次打开
     /// テキスト页签”的停顿;headless 用例不需要。
     pub warm_text: bool,
+    /// Texture pixels per game pixel for the wgpu screen and text surfaces
+    /// (1 = game size). Hosts with denser screens set 2 or 3 for sharp text.
+    pub render_scale: u32,
     /// 是否执行渲染(默认 true)。
     ///
     /// `false` = 完全跳过合成/上屏,只跑 VM 与声音(复用首帧的呈现面)。
@@ -361,6 +364,7 @@ impl Default for EngineOptions {
             gpu_context: None,
             font_bytes: Vec::new(),
             warm_text: false,
+            render_scale: 1,
             path_overrides: HostPathOverrides::default(),
             font: FontChoice::Script,
             font_lock: false,
@@ -958,6 +962,8 @@ impl Engine {
                         "wgpu 初始化失败: {d};可用 --wgpu-backend/--wgpu-adapter,或改用 --backend soft"
                     ))
                 })?;
+                let mut wgpu = wgpu;
+                wgpu.set_render_scale(opts.render_scale);
                 let configured = opts.reconcile;
                 let check = if opts.reconcile {
                     let store = TextureStore::new_with_tuning(
@@ -2842,6 +2848,21 @@ impl Engine {
         Ok(bytes.len())
     }
 
+    /// Writes the screen at its full render-scaled size as PNG.
+    pub fn write_png_full(&mut self, path: &std::path::Path) -> CliResult<usize> {
+        let surface = match &mut self.renderer {
+            Renderer::Wgpu { renderer, .. } => renderer
+                .read_screen_full()
+                .map_err(|d| Failure::runtime(format!("screen readback failed: {d}")))?,
+            Renderer::Soft(_) => return self.write_png(path),
+        };
+        let bytes =
+            png::png_bytes(&surface).map_err(|e| Failure::runtime(format!("PNG: {e}")))?;
+        std::fs::write(path, &bytes)
+            .map_err(|e| Failure::runtime(format!("write {}: {e}", path.display())))?;
+        Ok(bytes.len())
+    }
+
     /// 把**当前帧已物化**的立绘层逐个读回写 PNG(`<dir>/layers/`)。
     ///
     /// 分块定位用:立绘是「基图 + 一串 `CGACT` 加工」合成出来的,肉眼看
@@ -2923,6 +2944,22 @@ impl Engine {
     /// 软后端或尚未渲染过 = `None`(宿主退回 `last_surface` 上传)。
     pub fn screen_handle(&self) -> Option<(u64, u32, u32)> {
         self.last_screen
+    }
+
+    /// Sets the wgpu render scale (see [`EngineOptions::render_scale`]).
+    /// Surfaces made before the change keep their scale.
+    pub fn set_render_scale(&mut self, scale: u32) {
+        if let Renderer::Wgpu { renderer, .. } = &mut self.renderer {
+            renderer.set_render_scale(scale);
+        }
+    }
+
+    /// Texture pixels per game pixel of the screen texture.
+    pub fn render_scale(&self) -> u32 {
+        match &self.renderer {
+            Renderer::Wgpu { renderer, .. } => renderer.render_scale(),
+            Renderer::Soft(_) => 1,
+        }
     }
 
     /// 当前屏幕纹理本体(流式呈现直采用)。

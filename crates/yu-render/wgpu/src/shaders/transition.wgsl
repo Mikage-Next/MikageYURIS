@@ -41,6 +41,11 @@ struct Params {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    // Render scales (texture pixels per game pixel):
+    // x = target, y = base, z = from, w = to.
+    sc: vec4<u32>,
+    // x = mask.
+    sc2: vec4<u32>,
 };
 
 @group(0) @binding(0) var t_base: texture_2d<f32>;
@@ -60,19 +65,30 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(pos[index], 0.0, 1.0);
 }
 
-fn load_or_zero(t: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(t));
+// `p` is a game pixel, `sub` the target texture pixel inside it, `so` the
+// target scale and `si` the scale of `t`.
+fn load_or_zero(t: texture_2d<f32>, p: vec2<i32>, si: i32, sub: vec2<i32>, so: i32) -> vec4<f32> {
+    let d = vec2<i32>(textureDimensions(t)) / si;
     if (p.x < 0 || p.y < 0 || p.x >= d.x || p.y >= d.y) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    return textureLoad(t, p, 0);
+    return textureLoad(t, p * si + (sub * si) / so, 0);
 }
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(floor(frag.xy));
-    let base = textureLoad(t_base, p, 0);
-    let from_dim = vec2<i32>(textureDimensions(t_from));
+    // Work in game pixels: `p` is the logical pixel, `sub` the texture pixel
+    // inside it. At scale 1 this is exactly the old integer-pixel code.
+    let so = max(1, i32(u.sc.x));
+    let sb = max(1, i32(u.sc.y));
+    let sf = max(1, i32(u.sc.z));
+    let st = max(1, i32(u.sc.w));
+    let sm = max(1, i32(u.sc2.x));
+    let pp = vec2<i32>(floor(frag.xy));
+    let p = pp / so;
+    let sub = pp % so;
+    let base = textureLoad(t_base, p * sb + (sub * sb) / so, 0);
+    let from_dim = vec2<i32>(textureDimensions(t_from)) / sf;
     let sp = p - vec2<i32>(u.dx, u.dy);
     // 落点/源矩形外:官方不写目标。
     if (sp.x < 0 || sp.y < 0 || sp.x >= from_dim.x || sp.y >= from_dim.y) {
@@ -81,8 +97,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     if (u.mode == 0u) {
         // TRANSITION:与 lerp.wgsl 同一 alpha 加权整数式(k = SET+1)。
-        let from_c = textureLoad(t_from, sp, 0);
-        let to_c = load_or_zero(t_to, sp);
+        let from_c = textureLoad(t_from, sp * sf + (sub * sf) / so, 0);
+        let to_c = load_or_zero(t_to, sp, st, sub, so);
         let a = vec4<f32>(round(from_c * 255.0));
         let b = vec4<f32>(round(to_c * 255.0));
         let set0 = clamp(u.progress, 0, 255);
@@ -102,15 +118,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // TRANSITION2 端点:原样拷贝(含 alpha)。
     if (u.progress <= 0) {
-        return textureLoad(t_from, sp, 0);
+        return textureLoad(t_from, sp * sf + (sub * sf) / so, 0);
     }
     if (u.progress >= 255) {
-        return load_or_zero(t_to, sp);
+        return load_or_zero(t_to, sp, st, sub, so);
     }
 
-    let from_c = vec4<u32>(round(textureLoad(t_from, sp, 0) * 255.0));
-    let to_c = vec4<u32>(round(load_or_zero(t_to, sp) * 255.0));
-    let mask = vec4<u32>(round(load_or_zero(t_mask, sp) * 255.0));
+    let from_c = vec4<u32>(round(textureLoad(t_from, sp * sf + (sub * sf) / so, 0) * 255.0));
+    let to_c = vec4<u32>(round(load_or_zero(t_to, sp, st, sub, so) * 255.0));
+    let mask = vec4<u32>(round(load_or_zero(t_mask, sp, sm, sub, so) * 255.0));
     let m = i32(mask.z);
     let progress = u.progress; // 1..254
     let k = 256 - progress;

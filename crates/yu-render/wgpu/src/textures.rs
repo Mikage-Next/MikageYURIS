@@ -480,8 +480,10 @@ impl Default for TextureCache {
 /// 一个可渲染的 RGBA8 目标(屏幕或组离屏)。
 pub struct RenderTarget {
     pub id: u64,
+    /// Logical size (game pixels); the texture is `scale` times as large.
     pub width: u32,
     pub height: u32,
+    pub scale: u32,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -526,6 +528,8 @@ pub struct TargetSet {
     /// 是否启用延迟物化(构造时读环境变量;测试/宿主可覆盖)。
     defer_enabled: bool,
     scale: Option<RenderTarget>,
+    /// Texture pixels per game pixel for the screen and group targets.
+    render_scale: u32,
 }
 
 /// 一条延迟物化的快照请求。
@@ -573,7 +577,18 @@ impl TargetSet {
             // 默认关;宿主经 `RenderTuning.snapshot_defer` 显式开启。
             defer_enabled: false,
             scale: None,
+            render_scale: 1,
         }
+    }
+
+    /// Texture pixels per game pixel for the screen and group targets.
+    pub fn render_scale(&self) -> u32 {
+        self.render_scale
+    }
+
+    /// Sets the render scale; targets are rebuilt at their next use.
+    pub fn set_render_scale(&mut self, scale: u32) {
+        self.render_scale = scale.max(1);
     }
 
     /// 是否启用快照延迟物化。
@@ -822,12 +837,12 @@ impl TargetSet {
         let reusable = self
             .screen
             .as_ref()
-            .is_some_and(|t| t.width == width && t.height == height);
+            .is_some_and(|t| t.width == width && t.height == height && t.scale == self.render_scale);
         if !reusable {
             if let Some(old) = self.screen.take() {
                 pipelines.forget_texture(old.id);
             }
-            let target = create_target(ctx, width, height, "screen")?;
+            let target = create_target(ctx, width, height, self.render_scale, "screen")?;
             self.screen = Some(target);
         }
         Ok(self.screen.as_ref().expect("screen target set above"))
@@ -849,7 +864,7 @@ impl TargetSet {
             if let Some(old) = self.scale.take() {
                 pipelines.forget_texture(old.id);
             }
-            let target = create_target(ctx, width, height, "display scale")?;
+            let target = create_target(ctx, width, height, 1, "display scale")?;
             self.scale = Some(target);
         }
         Ok(self.scale.as_ref().expect("scale target set above"))
@@ -866,16 +881,16 @@ impl TargetSet {
         let reusable = self
             .offscreen
             .get(id)
-            .is_some_and(|t| t.width == width && t.height == height);
+            .is_some_and(|t| t.width == width && t.height == height && t.scale == self.render_scale);
         if !reusable {
-            if !self.budget_ok(width, height) {
+            if !self.budget_ok(width * self.render_scale, height * self.render_scale) {
                 return Err(Diag::fatal(code::TARGET, yu_log::Boundary::Platform)
                     .with_detail("组离屏目标预算不足"));
             }
             if let Some(old) = self.offscreen.remove(id) {
                 pipelines.forget_texture(old.id);
             }
-            let target = create_target(ctx, width, height, "offscreen group")?;
+            let target = create_target(ctx, width, height, self.render_scale, "offscreen group")?;
             self.offscreen.insert(id.clone(), target);
         }
         Ok(self.offscreen.get(id).expect("offscreen target set above"))
@@ -905,7 +920,7 @@ impl TargetSet {
             if let Some(old) = self.composites.remove(&key) {
                 pipelines.forget_texture(old.id);
             }
-            let target = create_target(ctx, width, height, "layer composite")?;
+            let target = create_target(ctx, width, height, 1, "layer composite")?;
             self.composites.insert(key.clone(), target);
         }
         Ok(self
@@ -969,7 +984,8 @@ impl TargetSet {
             .chain(self.composites.values())
             .chain(self.scale.iter())
         {
-            total += (target.width as usize) * (target.height as usize) * 4;
+            let scale = target.scale as usize;
+            total += (target.width as usize) * (target.height as usize) * scale * scale * 4;
         }
         for target in self.snapshots.values() {
             total += target.bytes();
@@ -1024,14 +1040,16 @@ fn create_target(
     ctx: &GpuContext,
     width: u32,
     height: u32,
+    scale: u32,
     what: &'static str,
 ) -> Result<RenderTarget, Diag> {
-    ctx.check_dimensions(width, height, what)?;
+    let (pw, ph) = (width * scale, height * scale);
+    ctx.check_dimensions(pw, ph, what)?;
     let descriptor = wgpu::TextureDescriptor {
         label: Some(what),
         size: wgpu::Extent3d {
-            width,
-            height,
+            width: pw,
+            height: ph,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1042,7 +1060,7 @@ fn create_target(
         view_formats: &[],
     };
     // 显存分配失败要能定位到具体目标:scope 抓 OOM 并转 Diag(不 panic)。
-    let texture = ctx.checked_oom(&format!("{what} {width}x{height}"), || {
+    let texture = ctx.checked_oom(&format!("{what} {pw}x{ph}"), || {
         ctx.device.create_texture(&descriptor)
     })?;
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1051,6 +1069,7 @@ fn create_target(
         id,
         width,
         height,
+        scale,
         texture,
         view,
     })

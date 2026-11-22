@@ -1102,8 +1102,10 @@ impl PipelineCache {
         from: &wgpu::TextureView,
         to: &wgpu::TextureView,
         f: u32,
+        scales: (u32, u32, u32),
     ) -> Result<wgpu::BindGroup, Diag> {
-        let values: [u32; 4] = [f, 0, 0, 0];
+        // `sc` (target, from, to) starts at the 16-byte aligned offset 16.
+        let values: [u32; 8] = [f, 0, 0, 0, scales.0, scales.1, scales.2, 0];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(
             &ctx.device,
             &wgpu::util::BufferInitDescriptor {
@@ -1239,13 +1241,24 @@ impl PipelineCache {
         dy: i32,
         set: i32,
         set2: i32,
+        scales: [u32; 5],
     ) -> Result<wgpu::BindGroup, Diag> {
+        // `scales` = target, base, from, to, mask. `sc` starts at offset 32
+        // and `sc2` at 48 (both 16-byte aligned).
         let uniform = [
             mode,
             dx as u32,
             dy as u32,
             set.clamp(0, 256) as u32,
             set2.clamp(0, 256) as u32,
+            0,
+            0,
+            0,
+            scales[0],
+            scales[1],
+            scales[2],
+            scales[3],
+            scales[4],
             0,
             0,
             0,
@@ -1303,8 +1316,10 @@ impl PipelineCache {
         dst_layer_alpha: u32,
         dx: i32,
         dy: i32,
+        scales: (u32, u32, u32),
     ) -> Result<wgpu::BindGroup, Diag> {
-        // 8×u32 = 32B:与 WGSL `Params`(含 dx/dy 与补齐)一致。
+        // 8×u32 = 32B:与 WGSL `Params`(含 dx/dy 与补齐)一致;之后接
+        // 16 字节对齐的 `sc`(目标、下层、上层的缩放)。
         let uniform = [
             mode,
             src_layer_alpha,
@@ -1313,6 +1328,10 @@ impl PipelineCache {
             dy as u32,
             0,
             0,
+            0,
+            scales.0,
+            scales.1,
+            scales.2,
             0,
         ];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(
@@ -1376,8 +1395,9 @@ impl PipelineCache {
         view: &wgpu::TextureView,
         params: [i32; 4],
         m: [f32; 4],
+        scale: u32,
     ) -> Result<wgpu::BindGroup, Diag> {
-        self.create_transform_bind_group_n(ctx, view, params, m, [0; 4])
+        self.create_transform_bind_group_n(ctx, view, params, m, [0; 4], scale)
     }
 
     /// 同上,额外带 4 个整数参数 `n`:旋涡的 `maxr`、扩散的
@@ -1389,6 +1409,7 @@ impl PipelineCache {
         params: [i32; 4],
         m: [f32; 4],
         n: [u32; 4],
+        scale: u32,
     ) -> Result<wgpu::BindGroup, Diag> {
         #[repr(C)]
         #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1399,6 +1420,8 @@ impl PipelineCache {
             pad: u32,
             m: [f32; 4],
             n: [u32; 4],
+            // Render scale in `sc[0]`; offset 48 is 16-byte aligned.
+            sc: [u32; 4],
         }
         let uniform = [Uniform {
             mode: params[0] as u32,
@@ -1407,6 +1430,7 @@ impl PipelineCache {
             pad: params[3] as u32,
             m,
             n,
+            sc: [scale, 0, 0, 0],
         }];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(
             &ctx.device,
@@ -1466,6 +1490,7 @@ impl PipelineCache {
         region: (i64, i64, i64, i64),
         dst: (u32, u32),
         bilinear: bool,
+        scales: (u32, u32),
     ) -> Result<wgpu::BindGroup, Diag> {
         let uniform = [
             region.0 as i32,
@@ -1476,6 +1501,10 @@ impl PipelineCache {
             dst.1 as i32,
             i32::from(bilinear),
             0i32,
+            scales.0 as i32,
+            scales.1 as i32,
+            0,
+            0,
         ];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(
             &ctx.device,
@@ -1520,8 +1549,19 @@ impl PipelineCache {
         dst_layer_alpha: u32,
         dx: i32,
         dy: i32,
+        scales: (u32, u32, u32),
     ) -> Result<wgpu::BindGroup, Diag> {
-        let uniform = [src_layer_alpha, dst_layer_alpha, dx as u32, dy as u32];
+        // 16 bytes of params, then `sc` (target, lower, upper) at offset 16.
+        let uniform = [
+            src_layer_alpha,
+            dst_layer_alpha,
+            dx as u32,
+            dy as u32,
+            scales.0,
+            scales.1,
+            scales.2,
+            0,
+        ];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(
             &ctx.device,
             &wgpu::util::BufferInitDescriptor {

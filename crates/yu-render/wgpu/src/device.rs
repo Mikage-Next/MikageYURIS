@@ -217,6 +217,9 @@ pub struct GpuContext {
     /// `Rgba8Unorm` 是否支持 storage `read_write`(GPU 文本 pass 的前提;
     /// 不支持时文本走 CPU 合成回退)。
     pub text_storage: bool,
+    /// Box-filter pipeline that shrinks scaled targets back to game size
+    /// (built on first use).
+    pub(crate) downsample: std::sync::Arc<std::sync::OnceLock<crate::downsample::Pipeline>>,
 }
 
 impl std::fmt::Debug for GpuContext {
@@ -309,6 +312,7 @@ impl GpuContext {
             queue,
             backend: info.backend,
             text_storage,
+            downsample: Default::default(),
         })
     }
 

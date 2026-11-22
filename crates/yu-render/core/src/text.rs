@@ -210,6 +210,11 @@ pub struct TextComposer {
     cache_clock: u64,
     /// 帧内合成统计(`YU_RENDER_TIMING` 诊断;`begin_frame_stats` 清零)。
     frame_stats: ComposeFrameStats,
+    /// Output pixels per game pixel. Draw positions and font sizes are in
+    /// game pixels; at a scale above 1 glyphs are rasterized that much
+    /// larger into a buffer that much larger, for sharp text on dense
+    /// screens.
+    scale: u32,
 }
 
 /// 一帧内合成缓存路径的计数与分段耗时(诊断用)。
@@ -568,6 +573,7 @@ impl TextComposer {
             cache_clock: 0,
             frame_stats: ComposeFrameStats::default(),
             host_font_bytes: Vec::new(),
+            scale: 1,
         }
     }
 
@@ -606,7 +612,47 @@ impl TextComposer {
             cache_clock: 0,
             frame_stats: ComposeFrameStats::default(),
             host_font_bytes: Vec::new(),
+            scale: 1,
         }
+    }
+
+    /// Output pixels per game pixel (see the `scale` field).
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    /// Sets the output scale; composed and cached text is dropped.
+    pub fn set_scale(&mut self, scale: u32) {
+        let scale = scale.max(1);
+        if scale != self.scale {
+            self.scale = scale;
+            self.clear_text_caches();
+            self.ascent_cache.clear();
+        }
+    }
+
+    /// The composite offsets of a draw in output pixels. An outline (3x3
+    /// offsets of `step` game pixels) becomes a filled ring at scale > 1,
+    /// so it has no gaps; a shadow just moves `scale` times as far.
+    fn output_offsets(&self, draw: &TextDraw) -> Vec<(i32, i32)> {
+        let (offsets, passes) = draw.composite_offsets();
+        let s = self.scale as i32;
+        if s == 1 {
+            return offsets[..passes].to_vec();
+        }
+        if passes == 9 {
+            let reach = offsets.iter().map(|o| o.0.abs()).max().unwrap_or(1) * s;
+            let mut steps: Vec<i32> = (-2..=2).map(|i| (i * reach) / 2).collect();
+            steps.dedup();
+            let mut out = Vec::with_capacity(steps.len() * steps.len());
+            for &dy in &steps {
+                for &dx in &steps {
+                    out.push((dx, dy));
+                }
+            }
+            return out;
+        }
+        offsets[..passes].iter().map(|&(dx, dy)| (dx * s, dy * s)).collect()
     }
 
     /// 字体是否可用(会触发一次懒加载)。
@@ -1204,6 +1250,7 @@ impl TextComposer {
         let sy = style.size_y.clamp(0, 0x100) as u16;
         let sx = if sx == 0 { 20 } else { sx };
         let sy = if sy == 0 { 20 } else { sy };
+        let (sx, sy) = (sx * self.scale as u16, sy * self.scale as u16);
         let mut s = FontStyle::engine_default(face);
         s.sx = sx;
         s.sy = sy;
@@ -1270,15 +1317,17 @@ impl TextComposer {
         // 引擎按 **偏移** 多次合成(3×3 邻域),不是同位置重复画
         // (REA `FUN_004056b8`;见 `TextDraw::composite_offsets`)。
         // 同位置叠 9 次会把 AA 边缘压实成实心 ⇒ 字变粗变白。
-        let (offsets, passes) = draw.composite_offsets();
+        let offsets = self.output_offsets(draw);
+        let passes = offsets.len();
         let decoded = self.decode_display_cached(draw.codec, &draw.bytes);
         let (chars, invalid) = (&decoded.chars, decoded.invalid);
         if invalid > 0 {
             stats.missing += invalid;
             stats.note("text.decode_invalid");
         }
-        let mut pen_x = draw.x as i32;
-        let baseline = draw.y as i32 + ascent;
+        let scale = self.scale as i32;
+        let mut pen_x = draw.x as i32 * scale;
+        let baseline = draw.y as i32 * scale + ascent;
         // `p8_timing` 关闭时连 `Instant` 都不取(旧实现每个字形 4 次)。
         let timing = self.tuning.p8_timing;
         let renderer = self.renderer.as_mut().expect("ensured above");
@@ -1398,13 +1447,15 @@ impl TextComposer {
             return Err("text.metrics_unavailable".to_string());
         };
         let blended = font_style.draw_mode == DrawMode::Blend;
-        let (offsets, passes) = draw.composite_offsets();
+        let offsets = self.output_offsets(draw);
+        let passes = offsets.len();
         let (chars, invalid) = self.decode_display(draw.codec, &draw.bytes);
         if invalid > 0 {
             return Err("text.decode_invalid".to_string());
         }
-        let mut pen_x = draw.x as i32;
-        let baseline = draw.y as i32 + ascent;
+        let scale = self.scale as i32;
+        let mut pen_x = draw.x as i32 * scale;
+        let baseline = draw.y as i32 * scale + ascent;
         let renderer = self.renderer.as_mut().expect("ensured above");
         let mut out = Vec::new();
         let mut missing = 0usize;
@@ -1524,12 +1575,13 @@ impl TextComposer {
             src.width
         } else {
             image.width
-        };
+        } * self.scale;
         let th = if image.height == 0 {
             src.height
         } else {
             image.height
-        };
+        } * self.scale;
+        let (draw_x, draw_y) = (draw.x * i64::from(self.scale), draw.y * i64::from(self.scale));
         if tw == 0 || th == 0 || src.width == 0 || src.height == 0 {
             stats.missing += 1;
             stats.note("text.image_size_unknown");
@@ -1549,8 +1601,8 @@ impl TextComposer {
         );
         touch_rect(
             &mut stats.dirty,
-            draw.x as i32,
-            draw.y as i32,
+            draw_x as i32,
+            draw_y as i32,
             tw as i32,
             th as i32,
             w,
@@ -1561,13 +1613,13 @@ impl TextComposer {
             .map(|c| ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff));
         let mut painted = false;
         for dy in 0..th as i64 {
-            let y = draw.y + dy;
+            let y = draw_y + dy;
             if y < 0 || y >= h as i64 {
                 continue;
             }
             let sy = (dy as u64 * src.height as u64 / th as u64) as u32;
             for dx in 0..tw as i64 {
-                let x = draw.x + dx;
+                let x = draw_x + dx;
                 if x < 0 || x >= w as i64 {
                     continue;
                 }
@@ -1720,6 +1772,7 @@ impl TextComposer {
             .skip(from)
             .map(|glyph| self.decode_display_char(glyph.codec, &glyph.bytes))
             .collect();
+        let scale = self.scale as i32;
         let renderer = self.renderer.as_mut().expect("ensured above");
         for ((glyph, ch), (mut font_style, ascent)) in layout
             .glyphs
@@ -1743,8 +1796,8 @@ impl TextComposer {
             let blended = blend_override.unwrap_or(font_style.draw_mode == DrawMode::Blend);
             match renderer.render_glyph(ch, &font_style, StylePolicy::Reference) {
                 Ok(image) => {
-                    let gx = glyph.x as i32 + image.left;
-                    let gy = glyph.y as i32 + ascent + image.top;
+                    let gx = glyph.x as i32 * scale + image.left;
+                    let gy = glyph.y as i32 * scale + ascent + image.top;
                     image.draw_onto(dst, w, h, gx, gy, blended);
                     touch_rect(
                         &mut stats.dirty,

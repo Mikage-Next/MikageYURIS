@@ -50,6 +50,8 @@ struct Params {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    // Render scales (texture pixels per game pixel): x = target, y = lower, z = upper.
+    sc: vec4<u32>,
 };
 
 @group(0) @binding(0) var t_lower: texture_2d<f32>;
@@ -68,13 +70,20 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let lower_dim = vec2<i32>(textureDimensions(t_lower));
-    let upper_dim = vec2<i32>(textureDimensions(t_upper));
-    let p = vec2<i32>(floor(frag.xy));
+    // Work in game pixels: `p` is the logical pixel, `sub` the texture pixel
+    // inside it. At scale 1 this is exactly the old integer-pixel code.
+    let so = max(1, i32(u.sc.x));
+    let sl = max(1, i32(u.sc.y));
+    let su = max(1, i32(u.sc.z));
+    let lower_dim = vec2<i32>(textureDimensions(t_lower)) / sl;
+    let upper_dim = vec2<i32>(textureDimensions(t_upper)) / su;
+    let pp = vec2<i32>(floor(frag.xy));
+    let p = pp / so;
+    let sub = pp % so;
 
     var lower = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (p.x >= 0 && p.y >= 0 && p.x < lower_dim.x && p.y < lower_dim.y) {
-        lower = textureLoad(t_lower, p, 0);
+        lower = textureLoad(t_lower, p * sl + (sub * sl) / so, 0);
     }
     // 上层按落点 `(dx,dy)` 贴入:目标像素 p 取上层 `p-(dx,dy)`;越界部分
     // 原样返回下层(与 CPU 参考实现 `apply_bitwise_at`/`apply_merge_at_layers`
@@ -83,7 +92,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (pu.x < 0 || pu.y < 0 || pu.x >= upper_dim.x || pu.y >= upper_dim.y) {
         return lower;
     }
-    let upper = textureLoad(t_upper, pu, 0);
+    let upper = textureLoad(t_upper, pu * su + (sub * su) / so, 0);
     let l_raw = vec4<u32>(round(lower * 255.0));
     let up_raw = vec4<u32>(round(upper * 255.0));
 

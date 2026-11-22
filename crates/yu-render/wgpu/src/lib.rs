@@ -70,6 +70,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod device;
+mod downsample;
 pub mod passes;
 pub mod pipelines;
 pub(crate) mod plan;
@@ -189,7 +190,8 @@ impl yu_render_core::SnapshotSource for WgpuSnapshotSource {
         let (width, height, texture) = {
             let registry = self.registry.borrow();
             let target = registry.get(&id)?;
-            (target.width, target.height, target.texture.clone())
+            let texture = downsample::logical(&self.ctx, &target.texture, target.scale, target.width, target.height);
+            (target.width, target.height, texture)
         };
         let encoder = self
             .ctx
@@ -312,6 +314,22 @@ impl WgpuRenderer {
     }
 
     /// 开启/关闭 `SIZE` 的双线性采样(手机画质选项;默认关闭 = 官方最近邻)。
+    /// Draws the screen (and the surfaces that hold text) at `scale` texture
+    /// pixels per game pixel, for hosts whose screen has more pixels than
+    /// the game. Readbacks stay at game size. Set it before the first frame.
+    pub fn set_render_scale(&mut self, scale: u32) {
+        let scale = scale.clamp(1, 4);
+        self.targets.set_render_scale(scale);
+        self.surfaces.set_render_scale(scale);
+        self.text.set_scale(scale);
+        self.screen_surface = None;
+    }
+
+    /// Texture pixels per game pixel of the screen target.
+    pub fn render_scale(&self) -> u32 {
+        self.targets.render_scale()
+    }
+
     pub fn set_force_bilinear_scale(&mut self, enabled: bool) {
         self.force_bilinear_scale = enabled;
     }
@@ -629,7 +647,8 @@ impl WgpuRenderer {
     pub fn read_snapshot(&mut self, id: CopyId) -> Option<Surface> {
         let (width, height, texture) = {
             let target = self.targets.snapshot(id)?;
-            (target.width, target.height, target.texture.clone())
+            let texture = downsample::logical(&self.ctx, &target.texture, target.scale, target.width, target.height);
+            (target.width, target.height, texture)
         };
         let encoder = self
             .ctx
@@ -644,21 +663,38 @@ impl WgpuRenderer {
         Some(surface)
     }
 
+    /// The current screen texture at its full (render-scaled) size.
+    pub fn read_screen_full(&mut self) -> Result<Surface, Diag> {
+        let target = self.targets.screen().ok_or_else(|| {
+            Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail("no screen target")
+        })?;
+        let (w, h) = (target.width * target.scale, target.height * target.scale);
+        let texture = target.texture.clone();
+        let mut surface = readback::read_texture(&self.ctx, &texture, w, h)?;
+        force_opaque(&mut surface);
+        Ok(surface)
+    }
+
     /// 同步读回**当前**屏幕纹理(`--shot` 末帧精确像素;低频)。
     pub fn read_screen_now(&mut self) -> Result<Surface, Diag> {
-        let (width, height, texture) = {
+        let (width, height, texture, scale) = {
             let target = self.targets.screen().ok_or_else(|| {
                 Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
                     .with_detail("没有屏幕目标可读")
             })?;
-            (target.width, target.height, target.texture.clone())
+            (target.width, target.height, target.texture.clone(), target.scale)
         };
-        let encoder = self
+        let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("yu-backend-wgpu read screen now"),
             });
+        let texture = if scale > 1 {
+            downsample::encode(&self.ctx, &mut encoder, &texture, scale, width, height)
+        } else {
+            texture
+        };
         let mut surface = self
             .readback
             .read_now(&self.ctx, &texture, width, height, encoder)?;
@@ -970,10 +1006,16 @@ impl WgpuRenderer {
                         .with_detail("帧结束时没有屏幕目标")
                 })?;
                 let t_inside = started.elapsed();
+                let mut encoder = encoder;
+                let screen_texture = if screen.scale > 1 {
+                    downsample::encode(&self.ctx, &mut encoder, &screen.texture, screen.scale, screen_width, screen_height)
+                } else {
+                    screen.texture.clone()
+                };
                 let out = if streaming {
                     self.readback.read(
                         &self.ctx,
-                        &screen.texture,
+                        &screen_texture,
                         screen_width,
                         screen_height,
                         encoder,
@@ -981,7 +1023,7 @@ impl WgpuRenderer {
                 } else {
                     self.readback.read_now(
                         &self.ctx,
-                        &screen.texture,
+                        &screen_texture,
                         screen_width,
                         screen_height,
                         encoder,
@@ -1464,16 +1506,17 @@ impl WgpuRenderer {
             return Err(Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
                 .with_detail("屏幕表面尺寸为 0"));
         }
+        let scale = self.targets.render_scale();
         let needs_new = self
             .screen_surface
             .as_ref()
-            .is_none_or(|s| s.width != width || s.height != height);
+            .is_none_or(|s| s.width != width || s.height != height || s.scale != scale);
         if needs_new {
             let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("yu screen surface (last presented)"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: width * scale,
+                    height: height * scale,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -1490,6 +1533,7 @@ impl WgpuRenderer {
                 id: 0,
                 width,
                 height,
+                scale,
                 texture,
                 view,
             });
@@ -1519,8 +1563,8 @@ impl WgpuRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
-                width,
-                height,
+                width: width * scale,
+                height: height * scale,
                 depth_or_array_layers: 1,
             },
         );

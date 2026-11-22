@@ -45,8 +45,13 @@ use crate::textures::RenderTarget;
 #[derive(Clone)]
 pub struct TexRef {
     pub id: u64,
+    /// Logical size: game pixels, the unit of every coordinate the engine
+    /// gives. The texture itself is `scale` times as large.
     pub width: u32,
     pub height: u32,
+    /// Texture pixels per game pixel (1 for assets; the render scale for
+    /// surfaces drawn at screen resolution).
+    pub scale: u32,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -57,13 +62,20 @@ impl TexRef {
             id: target.id,
             width: target.width,
             height: target.height,
+            scale: target.scale,
             texture: target.texture.clone(),
             view: target.view.clone(),
         }
     }
 
+    /// Texture size in texture pixels.
+    pub fn physical(&self) -> (u32, u32) {
+        (self.width * self.scale, self.height * self.scale)
+    }
+
     pub fn bytes(&self) -> usize {
-        (self.width as usize) * (self.height as usize) * 4
+        let (w, h) = self.physical();
+        (w as usize) * (h as usize) * 4
     }
 }
 
@@ -203,7 +215,10 @@ const MAX_SURFACE_TOTAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// 图层表面表 + 纹理池。
 pub struct LayerSurfaces {
     layers: BTreeMap<LayerId, LayerState>,
-    pool: BTreeMap<(u32, u32), Vec<Rc<TexRef>>>,
+    pool: BTreeMap<(u32, u32, u32), Vec<Rc<TexRef>>>,
+    /// Texture pixels per game pixel for surfaces that hold text (and what
+    /// is made from them); 1 = draw everything at game size.
+    render_scale: u32,
     /// `TRIM` 的非资产源裁剪边界缓存:`(纹理 id, 内容 hash, mask) → 边界`。
     ///
     /// 非资产源(快照/过渡/合成结果)没有 CPU 像素,旧路径每次 TRIM 都整图
@@ -239,6 +254,7 @@ impl LayerSurfaces {
         Self {
             layers: BTreeMap::new(),
             pool: BTreeMap::new(),
+            render_scale: 1,
             content_trim: BTreeMap::new(),
             owned_textures: std::collections::BTreeSet::new(),
             frame: 0,
@@ -531,21 +547,33 @@ impl LayerSurfaces {
     ///
     /// `what` 只用于 OOM 诊断定位;尺寸非法/超预算返回 `Err`(调用方按
     /// 跳过计数,不猜)。
+    pub fn render_scale(&self) -> u32 {
+        self.render_scale
+    }
+
+    pub fn set_render_scale(&mut self, scale: u32) {
+        self.render_scale = scale.max(1);
+    }
+
+    /// A surface of `width` x `height` game pixels, `scale` texture pixels
+    /// per game pixel.
     pub fn acquire(
         &mut self,
         ctx: &GpuContext,
         width: u32,
         height: u32,
+        scale: u32,
         what: &'static str,
     ) -> Result<Rc<TexRef>, String> {
         if width == 0 || height == 0 {
             return Err("gpu.surface.zero_size".to_string());
         }
-        let bytes = (width as usize) * (height as usize) * 4;
+        let scale = scale.max(1);
+        let bytes = (width as usize) * (height as usize) * (scale as usize).pow(2) * 4;
         if bytes > MAX_SURFACE_BYTES {
             return Err(format!("gpu.surface.too_large {width}x{height}"));
         }
-        if let Some(list) = self.pool.get_mut(&(width, height)) {
+        if let Some(list) = self.pool.get_mut(&(width, height, scale)) {
             if let Some(tex) = list.pop() {
                 self.pooled_bytes = self.pooled_bytes.saturating_sub(tex.bytes());
                 self.stats.reused += 1;
@@ -564,14 +592,14 @@ impl LayerSurfaces {
             }
         }
         let ctx_checked = ctx
-            .check_dimensions(width, height, what)
+            .check_dimensions(width * scale, height * scale, what)
             .map_err(|diag| diag.code.to_string())?;
         let _ = ctx_checked;
         let descriptor = wgpu::TextureDescriptor {
             label: Some(what),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: width * scale,
+                height: height * scale,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -599,6 +627,7 @@ impl LayerSurfaces {
             id,
             width,
             height,
+            scale,
             texture,
             view,
         }))
@@ -637,7 +666,7 @@ impl LayerSurfaces {
         if bytes > POOL_MAX_BYTES || bytes > POOL_MAX_TEXTURE_BYTES {
             return;
         }
-        let entry = self.pool.entry((tex.width, tex.height)).or_default();
+        let entry = self.pool.entry((tex.width, tex.height, tex.scale)).or_default();
         if entry.len() >= POOL_PER_SIZE {
             return;
         }

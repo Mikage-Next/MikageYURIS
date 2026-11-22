@@ -29,6 +29,9 @@ struct Params {
     m: vec4<f32>,
     // 需要额外整数参数的模式:旋涡的 maxr、扩散的 (方向, it, 基数, 每行块数)。
     n: vec4<u32>,
+    // Render scale: x = texture pixels per game pixel (source and target
+    // always share it). All logic below runs in game pixels.
+    sc: vec4<u32>,
 };
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
@@ -44,16 +47,29 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(pos[index], 0.0, 1.0);
 }
 
-fn dims() -> vec2<i32> {
-    return vec2<i32>(textureDimensions(t_src));
+// Texture pixel inside the current game pixel (set at the top of fs_main).
+var<private> g_sub: vec2<i32>;
+
+fn scale() -> i32 {
+    return max(1, i32(u.sc.x));
 }
 
-fn load(p: vec2<i32>) -> vec4<u32> {
+// Size in game pixels.
+fn dims() -> vec2<i32> {
+    return vec2<i32>(textureDimensions(t_src)) / scale();
+}
+
+// Load at game pixel `p`, texture sub-pixel `sub`.
+fn load_sub(p: vec2<i32>, sub: vec2<i32>) -> vec4<u32> {
     let d = dims();
     if (p.x < 0 || p.y < 0 || p.x >= d.x || p.y >= d.y) {
         return vec4<u32>(0u, 0u, 0u, 0u);
     }
-    return vec4<u32>(round(textureLoad(t_src, p, 0) * 255.0));
+    return vec4<u32>(round(textureLoad(t_src, p * scale() + sub, 0) * 255.0));
+}
+
+fn load(p: vec2<i32>) -> vec4<u32> {
+    return load_sub(p, g_sub);
 }
 
 fn luma(rgb: vec3<u32>) -> u32 {
@@ -104,17 +120,37 @@ fn pack(px: vec4<u32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = scale();
     let d = dims();
-    let p = vec2<i32>(floor(frag.xy));
+    let pp = vec2<i32>(floor(frag.xy));
+    // `p` is the game pixel, `g_sub` the texture pixel inside it.
+    let p = pp / s;
+    g_sub = pp % s;
     if (p.x < 0 || p.y < 0 || p.x >= d.x || p.y >= d.y) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
+    // Mirrors also flip the sub-pixel so scaled textures mirror exactly.
     if (u.mode == 1u) {
-        return pack(load(vec2<i32>(d.x - 1 - p.x, p.y)));
+        return pack(load_sub(vec2<i32>(d.x - 1 - p.x, p.y), vec2<i32>(s - 1 - g_sub.x, g_sub.y)));
     }
     if (u.mode == 2u) {
-        return pack(load(vec2<i32>(p.x, d.y - 1 - p.y)));
+        return pack(load_sub(vec2<i32>(p.x, d.y - 1 - p.y), vec2<i32>(g_sub.x, s - 1 - g_sub.y)));
+    }
+    if (u.mode == 9u && s > 1) {
+        // Scaled: rotate around the centre in game pixels using the texture
+        // pixel centre, sample the nearest texture pixel.
+        let fx = (f32(pp.x) + 0.5) / f32(s) - 0.5 - u.m.z;
+        let fy = (f32(pp.y) + 0.5) / f32(s) - 0.5 - u.m.w;
+        let sx = u.m.y * fx + u.m.x * fy + u.m.z;
+        let sy = -(u.m.x) * fx + u.m.y * fy + u.m.w;
+        let tx = i32(floor((sx + 0.5) * f32(s)));
+        let ty = i32(floor((sy + 0.5) * f32(s)));
+        let td = vec2<i32>(textureDimensions(t_src));
+        if (tx < 0 || ty < 0 || tx >= td.x || ty >= td.y) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        return textureLoad(t_src, vec2<i32>(tx, ty), 0);
     }
     if (u.mode == 9u) {
         let fx = f32(p.x) - u.m.z;

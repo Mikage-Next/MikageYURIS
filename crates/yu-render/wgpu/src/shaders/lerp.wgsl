@@ -21,6 +21,8 @@ struct Lerp {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    // Render scales (texture pixels per game pixel): x = target, y = from, z = to.
+    sc: vec4<u32>,
 };
 
 @group(0) @binding(0) var t_from: texture_2d<f32>;
@@ -40,17 +42,24 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let to_dim = vec2<i32>(textureDimensions(t_to));
-    let from_dim = vec2<i32>(textureDimensions(t_from));
-    let p = vec2<i32>(floor(frag.xy));
+    // Work in game pixels: `p` is the logical pixel, `sub` the texture pixel
+    // inside it. At scale 1 this is exactly the old integer-pixel code.
+    let so = max(1, i32(u.sc.x));
+    let sf = max(1, i32(u.sc.y));
+    let st = max(1, i32(u.sc.z));
+    let to_dim = vec2<i32>(textureDimensions(t_to)) / st;
+    let from_dim = vec2<i32>(textureDimensions(t_from)) / sf;
+    let pp = vec2<i32>(floor(frag.xy));
+    let p = pp / so;
+    let sub = pp % so;
 
     var to_c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (p.x >= 0 && p.y >= 0 && p.x < to_dim.x && p.y < to_dim.y) {
-        to_c = textureLoad(t_to, p, 0);
+        to_c = textureLoad(t_to, p * st + (sub * st) / so, 0);
     }
     var from_c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (p.x >= 0 && p.y >= 0 && p.x < from_dim.x && p.y < from_dim.y) {
-        from_c = textureLoad(t_from, p, 0);
+        from_c = textureLoad(t_from, p * sf + (sub * sf) / so, 0);
     }
 
     let b = vec4<f32>(round(to_c * 255.0));

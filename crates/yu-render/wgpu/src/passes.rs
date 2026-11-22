@@ -565,12 +565,17 @@ impl Planner<'_> {
             } else if !content.is_identity() {
                 FilterKind::Point
             } else {
-                pick_filter(
-                    self.frame,
-                    content.width,
-                    content.height,
-                    draw_w.round() as u32,
-                    draw_h.round() as u32,
+                aligned_filter(
+                    pick_filter(
+                        self.frame,
+                        content.width,
+                        content.height,
+                        draw_w.round() as u32,
+                        draw_h.round() as u32,
+                    ),
+                    (x, y),
+                    (draw_w * scale_x, draw_h * scale_y),
+                    (content.width, content.height),
                 )
             };
             let tex_id = content.tex.id;
@@ -603,8 +608,12 @@ impl Planner<'_> {
                         let view = texture.view.clone();
                         let width = explicit_size.map_or(natural_width, |size| size.width);
                         let height = explicit_size.map_or(natural_height, |size| size.height);
-                        let filter =
-                            pick_filter(self.frame, natural_width, natural_height, width, height);
+                        let filter = aligned_filter(
+                            pick_filter(self.frame, natural_width, natural_height, width, height),
+                            (x, y),
+                            (f64::from(width) * scale_x, f64::from(height) * scale_y),
+                            (natural_width, natural_height),
+                        );
                         self.draw(
                             out,
                             blend,
@@ -638,8 +647,12 @@ impl Planner<'_> {
                         // 按矩形缩放绘制;缺省用纹理自然尺寸。
                         let width = explicit_size.map_or(natural_width, |size| size.width);
                         let height = explicit_size.map_or(natural_height, |size| size.height);
-                        let filter =
-                            pick_filter(self.frame, natural_width, natural_height, width, height);
+                        let filter = aligned_filter(
+                            pick_filter(self.frame, natural_width, natural_height, width, height),
+                            (x, y),
+                            (f64::from(width) * scale_x, f64::from(height) * scale_y),
+                            (natural_width, natural_height),
+                        );
                         self.draw(
                             out,
                             blend,
@@ -1034,6 +1047,24 @@ pub(crate) fn supported_blend(mode: BlendMode) -> Option<BlendMode> {
     // 4/8/10..18 没有 case(手册名仅文档)⇒ 按通常路径绘制,不丢层。
     // 见 `yu_gfx::BlendMode::engine_effective` 与 `docs/render-parity.md` §5.2。
     Some(mode.engine_effective())
+}
+
+/// A draw that puts each texel on exactly one game pixel samples texel
+/// centres, where linear and point filtering agree at game size. Above game
+/// size (render scale > 1) linear would blend neighbours, so such draws use
+/// point filtering to stay identical to the game-size picture.
+fn aligned_filter(
+    filter: FilterKind,
+    (x, y): (f64, f64),
+    (width, height): (f64, f64),
+    (source_width, source_height): (u32, u32),
+) -> FilterKind {
+    let one_to_one = width == f64::from(source_width) && height == f64::from(source_height);
+    if one_to_one && x.fract() == 0.0 && y.fract() == 0.0 {
+        FilterKind::Point
+    } else {
+        filter
+    }
 }
 
 pub(crate) fn pick_filter(

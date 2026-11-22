@@ -20,6 +20,8 @@ struct Params {
     dst_h: u32,
     bilinear: u32,
     _pad: u32,
+    // Render scales: x = target, y = source (texture pixels per game pixel).
+    sc: vec4<u32>,
 };
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
@@ -45,18 +47,22 @@ fn texel(p: vec2<i32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    // `p` is in target texture pixels; the region and sizes are in game
+    // pixels. At scale 1 both formulas reduce to the CPU reference.
     let p = vec2<i32>(floor(frag.xy));
+    let so = max(1, i32(u.sc.x));
+    let si = max(1, i32(u.sc.y));
     let dw = max(1, i32(u.dst_w));
     let dh = max(1, i32(u.dst_h));
     if (u.bilinear == 0u) {
-        let sx = u.x0 + p.x * u.cw / dw;
-        let sy = u.y0 + p.y * u.ch / dh;
+        let sx = ((u.x0 * dw * so + p.x * u.cw) * si) / (dw * so);
+        let sy = ((u.y0 * dh * so + p.y * u.ch) * si) / (dh * so);
         return texel(vec2<i32>(sx, sy)) / 255.0;
     }
     let fcw = f32(u.cw);
     let fch = f32(u.ch);
-    let uu = (f32(p.x) + 0.5) * fcw / f32(dw) - 0.5 + f32(u.x0);
-    let vv = (f32(p.y) + 0.5) * fch / f32(dh) - 0.5 + f32(u.y0);
+    let uu = ((f32(p.x) + 0.5) / f32(so) * fcw / f32(dw) + f32(u.x0)) * f32(si) - 0.5;
+    let vv = ((f32(p.y) + 0.5) / f32(so) * fch / f32(dh) + f32(u.y0)) * f32(si) - 0.5;
     let fx = floor(uu);
     let fy = floor(vv);
     let tx = uu - fx;

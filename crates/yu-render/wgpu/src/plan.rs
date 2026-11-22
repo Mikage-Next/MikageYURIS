@@ -1332,6 +1332,7 @@ pub(crate) fn resolve_ref(
                 id: uploaded.id,
                 width: uploaded.width,
                 height: uploaded.height,
+                scale: 1,
                 texture: uploaded.texture.clone(),
                 view: uploaded.view.clone(),
             })
@@ -1347,6 +1348,7 @@ pub(crate) fn resolve_ref(
                 id: uploaded.id,
                 width: uploaded.width,
                 height: uploaded.height,
+                scale: 1,
                 texture: uploaded.texture.clone(),
                 view: uploaded.view.clone(),
             })
@@ -1362,6 +1364,7 @@ pub(crate) fn resolve_ref(
                 id: uploaded.id,
                 width: uploaded.width,
                 height: uploaded.height,
+                scale: 1,
                 texture: uploaded.texture.clone(),
                 view: uploaded.view.clone(),
             })
@@ -1433,7 +1436,9 @@ fn materialize(
         return Ok(content.clone());
     }
     let (x0, y0, x1, y1) = content_region(content);
-    let target = surfaces.acquire(ctx, content.width, content.height, what)?;
+    // The result keeps the source's detail: a scaled surface stays scaled.
+    let scale = content.tex.scale;
+    let target = surfaces.acquire(ctx, content.width, content.height, scale, what)?;
     pipelines
         .ensure_resample_pipeline(ctx)
         .map_err(|d| d.code.to_string())?;
@@ -1444,6 +1449,7 @@ fn materialize(
             (x0, y0, x1, y1),
             (content.width, content.height),
             content.bilinear,
+            (scale, content.tex.scale),
         )
         .map_err(|diag| diag.code.to_string())?;
     writes.fullscreen(&target, bind, AuxPipeline::Resample);
@@ -1685,10 +1691,19 @@ fn apply_image_pixels(
             .and_then(|v| v.as_int())
             .unwrap_or(0)
             .clamp(0, 256) as i32;
+        // Output at the finest scale among the inputs.
+        let t_scales = [
+            base.tex.scale,
+            from.tex.scale,
+            to_m.tex.scale,
+            mask.tex.scale,
+        ];
+        let out_scale = t_scales.iter().copied().max().unwrap_or(1);
         let out = surfaces.acquire(
             ctx,
             base.width,
             base.height,
+            out_scale,
             "transition anchored surface",
         )?;
         pipelines
@@ -1706,6 +1721,13 @@ fn apply_image_pixels(
                 dy,
                 set,
                 set2,
+                [
+                    out_scale,
+                    t_scales[0],
+                    t_scales[1],
+                    t_scales[2],
+                    t_scales[3],
+                ],
             )
             .map_err(|diag| diag.code.to_string())?;
         writes.fullscreen(&out, bind, AuxPipeline::Transition);
@@ -1757,7 +1779,8 @@ fn apply_image_pixels(
             surfaces.stats_mut().transitions_elided += 1;
             return Ok(());
         }
-        let out = surfaces.acquire(ctx, to.width, to.height, "transition surface")?;
+        let out_scale = source.tex.scale.max(to.tex.scale);
+        let out = surfaces.acquire(ctx, to.width, to.height, out_scale, "transition surface")?;
         // 取证:两源尺寸与内容 hash。`from_h == to_h` 说明脚本给的 ID2
         // 与 ID 是同一张纹理(过渡恒等),`to` 尺寸异常则输出画布会错。
         if tuning.trans_debug {
@@ -1779,7 +1802,13 @@ fn apply_image_pixels(
             .ensure_lerp_pipeline(ctx)
             .map_err(|d| d.code.to_string())?;
         let bind = pipelines
-            .create_lerp_bind_group(ctx, &source.tex.view, &to.tex.view, f)
+            .create_lerp_bind_group(
+                ctx,
+                &source.tex.view,
+                &to.tex.view,
+                f,
+                (out_scale, source.tex.scale, to.tex.scale),
+            )
             .map_err(|diag| diag.code.to_string())?;
         writes.fullscreen(&out, bind, AuxPipeline::Lerp);
         surfaces.stats_mut().surface_passes += 1;
@@ -1853,7 +1882,9 @@ fn apply_image_pixels(
         {
             return Err("gfx.mask.size.mismatch".to_string());
         }
-        let out = surfaces.acquire(ctx, width, height, "merge surface")?;
+        let out_scale = lower.tex.scale.max(upper_content.tex.scale);
+        let m_scales = (out_scale, lower.tex.scale, upper_content.tex.scale);
+        let out = surfaces.acquire(ctx, width, height, out_scale, "merge surface")?;
         // 层不透明度(`[层+0x80]`,0..256),命令时刻快照。REA 0.495:
         // - `MERGE`  `FUN_0043b33c`:`blend(dst, src, srcLayerAlpha, span)`
         //   ⇒ **只用上层的**;这里给下层传 256(恒等),不让它影响结果。
@@ -1877,6 +1908,7 @@ fn apply_image_pixels(
                         256,
                         dx,
                         dy,
+                        m_scales,
                     )
                     .map_err(|diag| diag.code.to_string())?,
                 AuxPipeline::LayerMerge,
@@ -1902,6 +1934,7 @@ fn apply_image_pixels(
                     dst_la,
                     dx,
                     dy,
+                    m_scales,
                 )
                 .map_err(|diag| diag.code.to_string())?;
             (bg, AuxPipeline::Composite)
@@ -1958,7 +1991,10 @@ fn apply_image_pixels(
             .as_ref()
             .map(|base| (base.width, base.height))
             .unwrap_or((current.width, current.height));
-        let out = surfaces.acquire(ctx, width, height, "paint surface")?;
+        // Same scale as the content; rects below are in game pixels and the
+        // quad is placed in NDC from the logical size, so they cover the
+        // right texture pixels at any scale.
+        let out = surfaces.acquire(ctx, width, height, current.tex.scale, "paint surface")?;
         writes.remember(&out);
         if !replaces {
             let base = base.as_ref().expect("非整层替换必须有基面");
@@ -2117,6 +2153,7 @@ fn apply_image_pixels(
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
+        let scale = base.tex.scale;
         let mut current = base.tex.clone();
         for it in 0..passes {
             let nx = (x1 - it + 1) / 2;
@@ -2124,7 +2161,7 @@ fn apply_image_pixels(
                 break;
             }
             for dir in 0..2u32 {
-                let out = surfaces.acquire(ctx, width, height, "diffusion pass")?;
+                let out = surfaces.acquire(ctx, width, height, scale, "diffusion pass")?;
                 let base_k = surfaces.diffusion_blocks();
                 let bind = pipelines
                     .create_transform_bind_group_n(
@@ -2133,6 +2170,7 @@ fn apply_image_pixels(
                         [20, 0, 0, 0],
                         [0.0; 4],
                         [dir, it as u32, base_k, nx as u32],
+                        scale,
                     )
                     .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
                 writes.fullscreen(&out, bind, AuxPipeline::Transform);
@@ -2167,14 +2205,15 @@ fn apply_image_pixels(
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
-        let mid = surfaces.acquire(ctx, width, height, "blur horizontal")?;
-        let out = surfaces.acquire(ctx, width, height, "blur vertical")?;
+        let scale = base.tex.scale;
+        let mid = surfaces.acquire(ctx, width, height, scale, "blur horizontal")?;
+        let out = surfaces.acquire(ctx, width, height, scale, "blur vertical")?;
         let bind_x = pipelines
-            .create_transform_bind_group(ctx, &base.tex.view, [10, radius, 0, 0], [0.0; 4])
+            .create_transform_bind_group(ctx, &base.tex.view, [10, radius, 0, 0], [0.0; 4], scale)
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         writes.fullscreen(&mid, bind_x, AuxPipeline::Transform);
         let bind_y = pipelines
-            .create_transform_bind_group(ctx, &mid.view, [11, radius, 0, 0], [0.0; 4])
+            .create_transform_bind_group(ctx, &mid.view, [11, radius, 0, 0], [0.0; 4], scale)
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         writes.fullscreen(&out, bind_y, AuxPipeline::Transform);
         surfaces.stats_mut().surface_passes += 2;
@@ -2190,7 +2229,8 @@ fn apply_image_pixels(
         }
         let set = image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0) as i32;
         let set2 = image.set2.as_ref().and_then(|v| v.as_int()).unwrap_or(0) as i32;
-        let out = surfaces.acquire(ctx, width, height, "filter surface")?;
+        let scale = base.tex.scale;
+        let out = surfaces.acquire(ctx, width, height, scale, "filter surface")?;
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
@@ -2212,7 +2252,7 @@ fn apply_image_pixels(
             [0.0, 0.0, 0.0, 0.0]
         };
         let bind = pipelines
-            .create_transform_bind_group_n(ctx, &base.tex.view, [mode, set, set2, 0], m, n)
+            .create_transform_bind_group_n(ctx, &base.tex.view, [mode, set, set2, 0], m, n, scale)
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         writes.fullscreen(&out, bind, AuxPipeline::Transform);
         surfaces.stats_mut().surface_passes += 1;
@@ -2237,7 +2277,8 @@ fn apply_image_pixels(
             return Err("gfx.imageop.resize.too_large".to_string());
         }
         let (new_w, new_h) = (new_w as u32, new_h as u32);
-        let out = surfaces.acquire(ctx, new_w, new_h, "resize surface")?;
+        // Same scale as the source so the copy below stays a texture copy.
+        let out = surfaces.acquire(ctx, new_w, new_h, base.tex.scale, "resize surface")?;
         writes.remember(&out);
         let mut pass = PlannedPass {
             target: Some(PlannedTarget::Commands),
@@ -2287,10 +2328,15 @@ fn apply_image_pixels(
         // (免 GPU 读回);只有区域复制/合成结果才走四边窄带读回。
         // 资产 CPU 像素已被预算回收时(`resident == false`)不重新解码,
         // 改读 GPU —— 避免在渲染线程上再付一次解码成本。
-        let asset_key = source_asset_key(frame, target).or_else(|| {
-            let key = gpu.asset_key_for_id(base.tex.id)?;
-            textures.resident(key).then_some(key)
-        });
+        // Asset pixels are unscaled; scaled surfaces must be scanned on the GPU.
+        let asset_key = if base.tex.scale != 1 {
+            None
+        } else {
+            source_asset_key(frame, target).or_else(|| {
+                let key = gpu.asset_key_for_id(base.tex.id)?;
+                textures.resident(key).then_some(key)
+            })
+        };
         let bounds = match asset_key {
             Some(key) => match textures.trim_bounds(key, set) {
                 Some(b) => (
@@ -2312,14 +2358,19 @@ fn apply_image_pixels(
                     };
                     b
                 } else {
+                    // Scan the real texture pixels, then map the bounds back to
+                    // game pixels: a game pixel is empty only if all its texture
+                    // pixels are.
+                    let bs = base.tex.scale;
                     let bounds = crate::readback::trim_bounds(
                         ctx,
                         &base.tex.texture,
-                        width,
-                        height,
+                        width * bs,
+                        height * bs,
                         set,
                     )
-                    .map_err(|diag| diag.code.to_string())?;
+                    .map_err(|diag| diag.code.to_string())?
+                    .map(|(x0, y0, x1, y1)| (x0 / bs, y0 / bs, x1 / bs, y1 / bs));
                     surfaces.stats_mut().cpu_fallbacks += 1;
                     surfaces.set_content_trim_bounds(
                         key,
@@ -2346,7 +2397,7 @@ fn apply_image_pixels(
         };
         let (x0, y0, x1, y1) = bounds;
         let (new_w, new_h) = ((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
-        let out = surfaces.acquire(ctx, new_w, new_h, "trim surface")?;
+        let out = surfaces.acquire(ctx, new_w, new_h, base.tex.scale, "trim surface")?;
         writes.remember(&out);
         let mut pass = PlannedPass {
             target: Some(PlannedTarget::Commands),
@@ -2399,6 +2450,18 @@ fn push_blit(
             src.width, src.height, src_origin, width, height, dst.width, dst.height, dst_origin
         ));
     }
+    // A texture copy cannot resample, so callers must acquire the destination
+    // at the source's scale. If they do not, degrade to a copy of the common
+    // area (wrong content but a valid command) instead of failing the frame.
+    // Origins and extents are in game pixels; the copy is in texture pixels.
+    let (ss, ds) = (src.scale, dst.scale);
+    let cs = ss.min(ds);
+    if ss != ds {
+        log::warn!(
+            target: "yu-render",
+            "[blit] {label}: src scale {ss} != dst scale {ds}, copying at scale {cs}"
+        );
+    }
     writes.remember(src);
     writes.remember(dst);
     let mut pass = PlannedPass {
@@ -2409,10 +2472,10 @@ fn push_blit(
         label,
         source_id: src.id,
         dest_id: dst.id,
-        src_origin,
-        dst_origin,
-        width,
-        height,
+        src_origin: (src_origin.0 * ss, src_origin.1 * ss),
+        dst_origin: (dst_origin.0 * ds, dst_origin.1 * ds),
+        width: width * cs,
+        height: height * cs,
     });
     writes.passes.push(pass);
     Ok(())
@@ -2515,7 +2578,8 @@ fn apply_copy(
             } else {
                 // 冻结文本:命令时刻已画的字形进快照(DIV-GFX-058)。
                 let raw = surfaces.raw_content(id).unwrap_or_else(|| content.clone());
-                let (cpu, _info) = content_cpu(ctx, layers, textures, contents, id, &raw)?;
+                let scale = text.scale();
+                let (cpu, _info) = content_cpu(ctx, layers, textures, contents, id, &raw, scale)?;
                 let refs: Vec<&yu_gfx::TextDraw> = copy.texts.iter().collect();
                 let images = text_images_for_draws(textures, &refs);
                 let (composed, stats) = text.compose_layer_assets(&cpu, &copy.texts, None, &images);
@@ -2536,8 +2600,9 @@ fn apply_copy(
                             .ok_or_else(|| "gpu.upload_missing".to_string())?;
                         let tex = Rc::new(TexRef {
                             id: id_upload,
-                            width: uploaded.width,
-                            height: uploaded.height,
+                            width: uploaded.width / scale,
+                            height: uploaded.height / scale,
+                            scale,
                             texture: uploaded.texture.clone(),
                             view: uploaded.view.clone(),
                         });
@@ -2547,8 +2612,8 @@ fn apply_copy(
                         Content {
                             tex,
                             uv: [0.0, 0.0, 1.0, 1.0],
-                            width: composed.width,
-                            height: composed.height,
+                            width: composed.width / scale,
+                            height: composed.height / scale,
                             bilinear: false,
                             display: None,
                             hash: 0,
@@ -2718,7 +2783,7 @@ fn materialize_snapshot_copy(
         &snapshot.source,
         "copy source",
     )?;
-    let out = surfaces.acquire(ctx, snapshot.out_w, snapshot.out_h, "copy snapshot")?;
+    let out = surfaces.acquire(ctx, snapshot.out_w, snapshot.out_h, materialized.tex.scale, "copy snapshot")?;
     writes.remember(&out);
     // 区域未铺满目标表面时先清屏,保证区域外像素为透明。
     if snapshot.clip_w < snapshot.out_w || snapshot.clip_h < snapshot.out_h {
@@ -2783,6 +2848,7 @@ fn backbuffer_content(
             id,
             width: uploaded.width,
             height: uploaded.height,
+            scale: 1,
             texture: uploaded.texture.clone(),
             view: uploaded.view.clone(),
         });
@@ -2799,6 +2865,7 @@ fn backbuffer_content(
                     id,
                     width: uploaded.width,
                     height: uploaded.height,
+                    scale: 1,
                     texture: uploaded.texture.clone(),
                     view: uploaded.view.clone(),
                 });
@@ -2823,6 +2890,7 @@ fn backbuffer_content(
         id,
         width: uploaded.width,
         height: uploaded.height,
+        scale: 1,
         texture: uploaded.texture.clone(),
         view: uploaded.view.clone(),
     });
@@ -3249,6 +3317,11 @@ struct CpuBaseInfo {
 }
 
 /// 文本合成的 CPU 基面像素(纯基图且可 CPU 解析时零读回)。
+///
+/// The pixels come at `scale` output pixels per game pixel (the text
+/// composer's scale): a surface already at that scale is read as it is,
+/// anything else is brought to game size and then enlarged (bilinear).
+#[allow(clippy::too_many_arguments)]
 fn content_cpu(
     ctx: &GpuContext,
     layers: &HashMap<&LayerId, &Layer>,
@@ -3256,8 +3329,52 @@ fn content_cpu(
     contents: &Contents,
     id: &LayerId,
     content: &Content,
+    scale: u32,
+) -> Result<(Texture, CpuBaseInfo), String> {
+    let (texture, info) = content_cpu_logical(ctx, layers, textures, contents, id, content, scale)?;
+    Ok((enlarge(texture, scale, content.width, content.height), info))
+}
+
+/// `texture` at `scale` times `width` x `height`: as it is when it already
+/// has that size, else enlarged from game size (nearest, so a box
+/// downsample gives the game-size pixels back exactly).
+fn enlarge(texture: Texture, scale: u32, width: u32, height: u32) -> Texture {
+    if scale <= 1 || (texture.width == width * scale && texture.height == height * scale) {
+        return texture;
+    }
+    yu_render_core::scale_region(&texture, width * scale, height * scale, None, false)
+}
+
+fn content_cpu_logical(
+    ctx: &GpuContext,
+    layers: &HashMap<&LayerId, &Layer>,
+    textures: &mut TextureStore,
+    contents: &Contents,
+    id: &LayerId,
+    content: &Content,
+    scale: u32,
 ) -> Result<(Texture, CpuBaseInfo), String> {
     let mut info = CpuBaseInfo::default();
+    // A surface already at the wanted scale is read at full size.
+    let same_scale = scale > 1
+        && content.is_identity()
+        && content.tex.scale == scale
+        && content.width == content.tex.width
+        && content.height == content.tex.height;
+    let reads_back = contents.contains_key(id)
+        || !matches!(
+            layers.get(id).map(|layer| &layer.texture),
+            Some(TextureRef::Asset(_) | TextureRef::Movie { .. } | TextureRef::SolidBlack1x1)
+        );
+    if same_scale && reads_back {
+        let t = std::time::Instant::now();
+        let (w, h) = content.tex.physical();
+        let surface = crate::readback::read_texture(ctx, &content.tex.texture, w, h)
+            .map_err(|diag| diag.code.to_string())?;
+        info.readback_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+        info.readbacks = 1;
+        return Ok((Texture { width: surface.width, height: surface.height, rgba: surface.rgba }, info));
+    }
     let mut texture = if !contents.contains_key(id) {
         let layer = layers.get(id).copied();
         match layer.map(|layer| &layer.texture) {
@@ -3313,10 +3430,18 @@ fn content_cpu(
     Ok((texture, info))
 }
 
+/// The content's texture at game size (shrunk first when it is scaled).
 fn read_back(ctx: &GpuContext, content: &Content) -> Result<Texture, String> {
-    let surface = crate::readback::read_texture(
+    let texture = crate::downsample::logical(
         ctx,
         &content.tex.texture,
+        content.tex.scale,
+        content.tex.width,
+        content.tex.height,
+    );
+    let surface = crate::readback::read_texture(
+        ctx,
+        &texture,
         content.tex.width,
         content.tex.height,
     )
@@ -3631,10 +3756,15 @@ fn apply_text(
         } else if let Some(asset) =
             asset_identity_base(ctx, frame, textures, gpu, targets, bases, &id, &raw)
         {
+            let asset = if text.scale() > 1 {
+                Rc::new(enlarge((*asset).clone(), text.scale(), raw.width, raw.height))
+            } else {
+                asset
+            };
             text.store_base(&id, base_key, Rc::clone(&asset));
             Ok(asset)
         } else {
-            match content_cpu(ctx, layers, textures, contents, &id, &raw) {
+            match content_cpu(ctx, layers, textures, contents, &id, &raw, text.scale()) {
                 Ok((texture, info)) => {
                     if info.readbacks > 0 {
                         log::debug!(
@@ -3679,11 +3809,12 @@ fn apply_text(
                 images.len()
             );
         }
+        let text_scale = text.scale();
         let composed = text.compose_layer_cached_assets(
             &id,
             revision,
             raw.hash,
-            dims,
+            (dims.0 * text_scale, dims.1 * text_scale),
             &draws,
             layout,
             &images,
@@ -3725,16 +3856,14 @@ fn apply_text(
         let (tex, cache_hash): (Rc<TexRef>, Option<u64>) = match existing {
             Some((hash, tex))
                 if hash == composed.hash
-                    && tex.width == composed.texture.width
-                    && tex.height == composed.texture.height =>
+                    && tex.physical() == (composed.texture.width, composed.texture.height) =>
             {
                 (tex, None)
             }
             Some((hash, tex))
                 if composed.dirty.is_some()
                     && composed.prev_hash == Some(hash)
-                    && tex.width == composed.texture.width
-                    && tex.height == composed.texture.height =>
+                    && tex.physical() == (composed.texture.width, composed.texture.height) =>
             {
                 // 逐字增量:只把新写到的像素矩形写进**现有的** GPU 纹理。
                 // 旧实现每个字符都新建整层纹理、整张上传、再删除旧纹理
@@ -3790,8 +3919,9 @@ fn apply_text(
                 let uploaded = gpu.get(id_upload).expect("uploaded text texture exists");
                 let tex = Rc::new(TexRef {
                     id: id_upload,
-                    width: uploaded.width,
-                    height: uploaded.height,
+                    width: uploaded.width / text_scale,
+                    height: uploaded.height / text_scale,
+                    scale: text_scale,
                     texture: uploaded.texture.clone(),
                     view: uploaded.view.clone(),
                 });

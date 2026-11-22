@@ -387,6 +387,9 @@ pub(crate) struct TextGpuJob {
     pub draw_count: u32,
     pub glyphs: u32,
     pub copy_base: bool,
+    /// Set when the base is at another render scale than the target: the
+    /// base is drawn stretched instead of copied.
+    stretch: Option<crate::downsample::Stretch>,
 }
 
 struct Entry {
@@ -550,6 +553,7 @@ impl TextGpuRenderer {
         }
         let width = base.width;
         let height = base.height;
+        let scale = surfaces.render_scale();
         // 同一层文本逐字变化时复用上一张目标表面(encode 会先整面拷贝基面,
         // 再写新字形);否则每显示一个字都 `acquire` 一张层尺寸纹理,
         // 一局游戏累积数千张,render 从 ~1ms 涨到几十 ms。
@@ -559,12 +563,13 @@ impl TextGpuRenderer {
             .filter(|entry| {
                 entry.target.width == width
                     && entry.target.height == height
+                    && entry.target.scale == scale
                     && entry.target.id != base.id
             })
             .map(|entry| Rc::clone(&entry.target));
         let target = match reused {
             Some(target) => target,
-            None => surfaces.acquire(ctx, width, height, "text_gpu")?,
+            None => surfaces.acquire(ctx, width, height, scale, "text_gpu")?,
         };
         // 按图集页分组:同一页的字形进同一个 draw list / compute job。
         // 键按 Arc 指针去重:同一字形位图在一帧内以多个 composite pass
@@ -630,7 +635,10 @@ impl TextGpuRenderer {
                     },
                 ],
             });
+            let stretch = (copy_base && base.scale != target.scale)
+                .then(|| crate::downsample::stretch(ctx, &base.view));
             jobs.push(TextGpuJob {
+                stretch,
                 base: Rc::clone(&base),
                 target: Rc::clone(&target),
                 bind_group,
@@ -644,7 +652,7 @@ impl TextGpuRenderer {
             });
             copy_base = false;
         }
-        let bytes = (width as usize) * (height as usize) * 4 + draw_bytes_total;
+        let bytes = target.bytes() + draw_bytes_total;
         self.clock += 1;
         self.cache.insert(
             layer.clone(),
@@ -683,7 +691,10 @@ impl TextGpuRenderer {
     /// 编码:基面整面拷贝到目标表面(每个目标一次),再按 draw 列表 dispatch。
     pub fn encode(&self, jobs: &[TextGpuJob], encoder: &mut wgpu::CommandEncoder) {
         for job in jobs {
-            if job.copy_base && job.base.id != job.target.id {
+            if let Some(stretch) = &job.stretch {
+                stretch.encode(encoder, &job.target.view);
+            } else if job.copy_base && job.base.id != job.target.id {
+                let (width, height) = job.base.physical();
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &job.base.texture,
@@ -698,8 +709,8 @@ impl TextGpuRenderer {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: job.base.width,
-                        height: job.base.height,
+                        width,
+                        height,
                         depth_or_array_layers: 1,
                     },
                 );
