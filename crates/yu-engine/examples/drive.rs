@@ -16,6 +16,7 @@
 //!   --shot PATH@F         screenshot after frame F (repeatable)
 //!   --fullshot PATH@F     screenshot at the full render-scaled size
 //!   --scale N             render scale (texture pixels per game pixel)
+//!   --pulse BUTTON@F      one-frame input pulse (MOUSE_U = wheel up)
 //!   --rescale N@F         change the render scale at frame F
 //! ```
 
@@ -32,6 +33,7 @@ enum Act {
     Shot(PathBuf),
     FullShot(PathBuf),
     Rescale(u32),
+    Pulse(String),
 }
 
 fn at(spec: &str) -> (&str, u64) {
@@ -88,6 +90,10 @@ fn main() {
             "--shot" => {
                 let (p, f) = at(&value);
                 acts.push((f, Act::Shot(p.into())));
+            }
+            "--pulse" => {
+                let (b, f) = at(&value);
+                acts.push((f, Act::Pulse(b.to_string())));
             }
             "--rescale" => {
                 let (n, f) = at(&value);
@@ -154,6 +160,7 @@ fn main() {
                     release.push((frame + 3, key.clone()));
                 }
                 Act::Rescale(n) => engine.set_render_scale(*n),
+                Act::Pulse(button) => engine.pulse_input(button),
                 Act::Shot(_) | Act::FullShot(_) => {}
             }
         }

@@ -1736,7 +1736,13 @@ impl Engine {
             self.sync_input();
         }
         // 脉冲已在本次 tick 消费(InputTimeline 只在该精确帧读 pulses)。
-        self.pulses.clear();
+        // The timeline keeps its last frame for every later frame, so a
+        // pulse with no input after it would repeat each frame (a wheel
+        // pulse kept scrolling the backlog): write a frame without it.
+        if !self.pulses.is_empty() {
+            self.pulses.clear();
+            self.sync_input();
+        }
         // 极短点击:按下已被本次 tick 看到,现在补上延迟的抬起。
         if !self.deferred_release.is_empty() {
             let releases = std::mem::take(&mut self.deferred_release);
