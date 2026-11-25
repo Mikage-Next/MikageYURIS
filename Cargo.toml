@@ -14,12 +14,14 @@ members = [
     "crates/yu-trace",
     "crates/yu-vfs",
     "crates/yu-platform/host-desktop",
+    "crates/yu-platform/host-disk",
     "crates/yu-platform/host-wasm",
     "crates/yu-platform/host-android",
     "crates/yu-platform/host-ios",
     "crates/yu-platform/mobile",
     "crates/yu-platform/movie-plmpeg",
     "crates/yu-platform/movie-android",
+    "crates/yu-platform/movie-ffmpeg",
     "crates/yu-platform/input",
     "crates/yu-render/core",
     "crates/yu-render/soft",
@@ -27,7 +29,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

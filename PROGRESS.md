@@ -16260,7 +16260,7 @@ Tyranor-Next 模块管理:
   → `kind=original … font=target/tmp/fontpatch-proj\qiandong.ttf`
   `evidence=["hook.ini: FONTFILENAME=qiandong.ttf FONTNAME=qiandong"]`。
 - `cargo build --workspace --all-targets` → 通过。注:本机用户目录含中文
-  (`C:\Users\鬼`),mimalloc 生成的 `mimalloc-static.cc` 按 GBK 读源文件会
+  (`C:\Users\<用户名>`),mimalloc 生成的 `mimalloc-static.cc` 按 GBK 读源文件会
   把 include 路径弄坏(`c1xx C1083`,与本改动无关);构建时加
   `CFLAGS=-utf-8 CXXFLAGS=-utf-8` 即通过。
 - 待主人用实际游戏验收:`auto` 下静态 UI/正文全部使用补丁字体。
@@ -16381,3 +16381,1851 @@ Tyranor-Next 模块管理:
 - `YURIS_SAMPLE_*` 全设:`cargo test -p yu-rt -p yu-save -p yu-gfx
   --no-fail-fast` → 全部 `ok`(yu-rt 131、yu-save 30、yu-gfx 各套件)。
 - 待主人实机:0.47x 内核 qsave → 官方 QLOAD;官方 0.47x 存档 → 内核 LOAD。
+
+## 成果 STRUCT-REFACTOR-V555 (2026-11-20) · 为 v555 差异改造做结构化拆分（行为保持）
+
+**目标**:按 `docs/architecture/optimization-2026-11-20.md` 的 O1/O2/O3 先做结构
+拆分,不引入 v555 语义、不改现有可观测行为;同时把存档写/读的容器路径抽成
+文件与**内存槽**共用,给 v555 `LOAD/SAVE[MEM]` 留出直接落点。
+
+**基线（拆分前实测）**:
+- `cargo test -p yu-rt -p yu-save --no-default-features`：
+  `yu-rt` lib **119**、consistency **4**、corpus **11**、corpus_golden **4**、
+  corpus_v2 **3**、fixture **131**、golden **3**；`yu-save` **30**。
+- 样本环境变量按 `AGENTS.md` §2 设置(`YURIS_SAMPLE_ERIS_YSBIN`/
+  `YURIS_SAMPLE_ERIS_ROOT`/`YURIS_SAMPLE_SDK0479`/`YURIS_SAMPLE_SDK0495`)。
+
+**改动**:
+1. **O1 `SemanticProfile`（新 `crates/yu-rt/src/semantics.rs`）**
+   - `SemanticProfile { ysc_version, varinfo_sjis }` + `SjisCodeMode`
+     (`Inert` / `FirstChar`);由 `TableSet::load_from` 后的 `Vm::boot_inner`
+     派生一次,存 `Vm` 新字段,提供只读 `Vm::semantics()`。
+   - 证据锚点写进模块文档:0.495 处理体 `0x456050..0x456ae4` 不读
+     `SJISCODE`;v555 `0x455200/0x4554a9` 才计算首字符码。
+   - `_SYSTEM_VERSION` 走的 `Vm::engine_version()` 也改为读本快照;
+     `tables_mut()` 文档明确只能预装载脚本/诊断,不得替换 `boot.yscm`
+     (否则门控快照与表事实脱节)。
+   - **本批不改 handler 行为**:`VARINFO` 仍按 0.495 惰性参数处理;
+     v555 批次再把门控切到 `semantics().varinfo_sjis`。
+2. **O2 handlers 拆分（纯搬运）**
+   - `src/vm/handlers.rs`（7,228 行）→ `handlers/mod.rs`（718 行,分派/表/
+     dispatch）+ `control` / `variables` / `file_io` / `media_info` / `text` /
+     `system` / `helpers` 七个子模块。
+   - 103 个 `impl Vm` 方法逐一机械比对:**函数体逐字一致**,只加
+     `pub(super)` 与模块头;`build_varact_plan` 保留 `handlers::` 再导出。
+3. **O3 fixture 拆分（纯搬运）**
+   - `tests/fixture.rs`（7,306 行）根文件缩到 17 行;子模块在
+     `tests/fixture/`: `common` / `control` / `variables` / `text` /
+     `file_save` / `media` / `system`。
+   - 用内联 `mod fixture { mod ...; }` 让标准模块解析指向 `tests/fixture/`,
+     不用 `#[path]`;`support` 仍为 `tests/support/mod.rs`,common 以
+     `crate::support::...` 再导出。
+   - 132 个测试逐块比对:除两处 `use support::Init;` →
+     `use crate::support::Init;`（模块路径变化）外,函数体逐字一致。
+4. **yu-save 容器路径抽取（行为保持）**
+   - `SaveState::flush` 抽出 `build_container(target_version, source, diags)`:
+     版本选择、版本档案(布局/var_id)、预约块序列化集中一处;诊断仍在
+     落盘成功后按旧顺序挂号。
+   - `load_block` / `load_image` 抽出 `read_save_file` + `decode_block` /
+     `decode_image`;错误文案保持逐字一致（`source` 为不含末尾 `]` 的命令
+     前缀,以兼容旧括号位置）。
+   - `profile.rs` 补记:**v555 存档容器实测仍为 `0x1E0`**,容器/块布局不变;
+     v555 差异在命令面（`LOAD/SAVE[MEM]` 内存槽、MEM 的 DNO 0 基）,下一批
+     只需在 `SaveState` 加内存槽表并复用上述容器路径。
+
+**验证（拆分后实测）**:
+```bash
+export TEMP="<side-repo>/workbench/tmp"; export TMP="$TEMP"
+export YURIS_SAMPLE_ERIS_YSBIN="<project-eris>/data/ysbin"
+export YURIS_SAMPLE_ERIS_ROOT="<project-eris>"
+export YURIS_SAMPLE_SDK0479="<sdk0479>/システム"
+export YURIS_SAMPLE_SDK0495="<sdk0495>/システム"
+cargo test -p yu-rt -p yu-save --no-default-features
+# → yu-rt lib 120、consistency 4、corpus 11、corpus_golden 4、corpus_v2 3、
+#   fixture 132、golden 3；yu-save 30；全部 ok
+cargo check --workspace --all-targets --no-default-features
+# → Finished(默认特性档受本机 mimalloc cl D8050 影响,按 AGENTS.md 既有办法)
+cargo fmt --all -- --check | grep <改动文件>
+# → 改动文件无格式差异(仓库其它文件有既有差异,未顺手格式化)
+```
+- `yu-rt` lib/fixture 各 +1:都是本次新增的
+  `boot_derives_semantic_profile_from_project_tables`;不是行为变化。
+- 机械校验脚本(一次性,产物在 `<side-repo>/workbench/tmp`):
+  handlers `orig methods: 103 new methods: 103`,missing/extra/mismatch 全空;
+  fixture `orig items: 153 new items: 153`,仅上述两处 import 路径差异。
+
+**未做(明确留给后续批次)**:
+- 未实现 `LOAD/SAVE[MEM]`、`VARINFO[SJISCODE]` 的 v555 首字符分支、
+  `PRODUCT`、v555 词法器/多语言;本批严格行为保持。
+- 未执行任何 git 写操作;`yu-emote` 子模块指针变化是进入本轮前的既有状态,
+  未触碰。
+
+## 成果 V555-RUNTIME (2026-11-20) · v555 运行期面落地:GOSUB 三组/MEM/TEXT[FILE]/PRODUCT/词法器
+
+**范围**:在结构重构后的骨架上落地 v555 商业分支的已取证运行期面
+（`DIV-RT-065`/`DIV-RT-066`）；未取证的 `_STR`、图形 P0 与 `MEM=99999`
+保持显式挂账,不猜值。
+
+**改动**:
+1. **GOSUB/RETURN 三组参数(全版本修复)**
+   - `GosubFrame` 拆 `args_int/args_flt/args_str` 与
+     `ret_int/ret_flt/ret_str`;`_PINT/_PFLT/_PSTR/_RINT/_RFLT/_RSTR`
+     各取本组,`_PFLG/_RFLG` 任一组置位。
+   - 根因:v555 剧本链 `GOSUB[PSTR="CSEL" PINT=1]` 的旧单一 `args[16]`
+     会让 PINT 覆盖 PSTR,宏搜索永远找不到命令名。档案 `DIV-RT-065`。
+2. **VARINFO v555**
+   - `SJISCODE`:首字符码(空串 0 / 单字节字节值 / lead `(lead<<8)|trail`);
+     门控走 `SemanticProfile.varinfo_sjis`(495 及更早 `Inert`,555 起
+     `FirstChar`),不再直接比较 `yscm.version`。
+   - `STRFIRST`:`[NO,NO2]` 闭区间最小串下标,ASCII 大小写不敏感。
+   - `NO2`:从属参数,单独出现按对齐 no-op;`UTF8CODE` 仍为惰性槽。
+3. **TEXT[FILE]**
+   - `op_text` 按参数表是否含 `FILE` 分派到 `op_text_file`(与 CSV 的
+     `LINE` 同范式)。
+   - 语义:ASCII 小写 + `/`→`\`、不补扩展名;读入 + 追加 CRLF,按
+     CRLF/CR/LF 切行,每行加 `0x0D` 写 `LET` 字符串一维数组,末尾两空元素;
+     `CLEAR` 清文本缓冲;打不开 Yield + `rt.text.file`。
+   - 新增 `rt.text.file.lines`(verbose 成功装载),避免成功/失败同码。
+4. **SAVE/LOAD[MEM]**
+   - `SaveHost` 增加 `save_mem`/`load_block_mem`/`load_image_mem` 默认
+     未实现(显式诊断);`SaveState` 增加稀疏内存槽 + `sv.mem.missing`;
+     复用 `build_container`/`decode_block`/`decode_image`。
+   - VM:`MEM` 优先于 `FILE`;MEM 的 DNO 0 基(文件仍 1..=1024);
+     `MEM=99999` 打包分支逐变体挂账;FILE+MEM 同时给时 verbose 记录
+     “MEM 优先,FILE 忽略”。
+5. **PRODUCT + 剧本词法器 + `_DROPFILE*`**
+   - `HandlerKind::Product` / `handlers/product.rs`:`COM=29`→LET 0;
+     `21/24` VFS 枚举;`22` `scenario::tokenize` 写
+     `STR[1024]+INT[1024]`;`23` 最近 `TEXT[FILE]` 行数;
+     `51/52/80/81/100/110` no-op。
+   - 已取证未实现 COM(`26/33/34/36/37/38/10201/10205/21000/21031/
+     0x2776..79`)逐 COM 挂 `rt.cmd.unimplemented`;未列出 COM 报一次
+     `rt.cmd.aligned_stub`;`COM=22` 位置/长度字段报一次 Info,
+     输出数组未定位报 `COM=22/vars`。
+   - `scenario.rs`:七个符号专用码 0x33..0x39、标识符/数字 0x20、
+     `//` 注释丢弃(消费方 `es_scenario_parser.yst` 实测)。
+   - `_DROPFILE`/`_DROPFILE_NUM` 系统变量;VFS 直接子文件枚举(上限
+     0x2000),`src`→`aux`。
+6. **生命周期/文本推进**
+   - `Scheduler::live_tasks`/`Engine::live_tasks`;桌面关闭/退出条件改为
+     `main_finished && live_tasks == 0`,避免 v555 主任务自然走完被误判结束。
+   - `text_reveal_complete`:无文本窗口即视为完成(官方 `FUN_00404914`),
+     修复 `TEXT[ID]` 之前的 `WORD/RETURNCODE` 永久停住。
+
+**诊断/可排查(未实现必留痕)**:
+- `_STR` / `_INT`:专项 `rt.sysvar.unimplemented` detail(P0-1,不猜空串/0)。
+- `SAVE/LOAD[MEM=99999]`:变体挂账;缺槽 `sv.mem.missing`。
+- `PRODUCT` 未实现 COM / 未知 COM / COM=22 字段与输出数组:分别
+  `rt.cmd.unimplemented` 或 `rt.cmd.aligned_stub`。
+- `TEXT[FILE]` 失败 `rt.text.file`,成功 `rt.text.file.lines`。
+- FILE+MEM 同时给、PRODUCT 缺 PSTR:verbose 记录优先级/空枚举。
+
+**验证**:
+```bash
+cargo test -p yu-rt -p yu-save --no-default-features
+# → lib 128 / consistency 4 / corpus 11 / corpus_golden 4 / corpus_v2 3 /
+#   fixture 140 / golden 3 / yu-save 31;全部 ok
+cargo check --workspace --all-targets --no-default-features
+# → Finished
+```
+新增回归(节选):
+`fixture::control::gosub_keeps_pint_and_pstr_groups_apart`;
+`fixture::variables::varinfo_sjiscode_{is_inert_on_495_projects,
+returns_first_char_code}`、`varinfo_strfirst_returns_smallest_index_case_insensitively`;
+`fixture::text::text_555_file_fills_let_string_array`;
+`fixture::file_save::save_and_load_mem_use_memory_slots_not_files`;
+`fixture::product::{product_com29_writes_mode_bit_zero_to_let,
+product_com21_enumerates_vfs_directory_into_dropfiles}`;
+`yu-save::state::tests::mem_save_roundtrips_container_without_disk`;
+`vm::handlers::text::text_file_tests::*`;`scenario::tests::*`。
+
+**v555 实机(headless,`<v555-2>`,GBK)**:
+```text
+yu-cli run <v555-2> --mode headless --frames 600 --patch gbk \
+  --log-file <tmp>/v555_600.jsonl --json <tmp>/v555_600_display.json
+→ exit=0; fatal=0
+→ PRODUCT[COM=21] PSTR="scenario/": 枚举 66 个文件
+→ TEXT[FILE] 201 次成功装载(67 文件 × base/cn/tw),失败 0
+→ PRODUCT[COM=22] token 文本/类型码已输出(位置/长度字段 Info 一次)
+→ rt.sysvar.unimplemented 84(_STR/_INT,显式 detail)
+→ gfx.info.missing 52,608 / gfx.info.unsupported 16,256(按钮/LINT2,
+  与 v555-gap P0-2 一致,未在本轮实现)
+→ 画面 600 帧仍只有 :/MOVIE 一层(品牌影片),未到标题;缺 _STR(P0-1)
+  与按钮纹理/过渡/背景 CG(P0-2..4)
+```
+- 结论:剧本文件列表/文本装载/词法入口/宏参数三组已通;标题不可见是
+  已挂账的 P0,不是本轮静默失败。
+
+**未做**:`_STR` getter/写入侧、`MEM=99999` 打包消费方、`PRODUCT`
+文件/对话框/注册表分支、`COM=22` 位置/长度字段、图形 P0-2..4、
+O4 词法器 oracle/O5 多语言。未执行任何 git 写操作。
+
+## 成果 V555-CGINFO-LINT2 (2026-11-21) · CGINFO 按钮号回读与启动剧本定位
+
+**问题**:v555 启动/菜单帧每帧刷出数百条
+`gfx.info.missing/unsupported @ es_buttonsearch.yst pc1 CGINFO[LINT2]`,
+按钮状态机不前进;桌面黑屏/无 logo/无 CAUTION。
+
+**根因与修复**:
+- 官方 `CG` 处理体把 `LINT`/`LINT2` 写入图层 `+0x58`/`+0x60`,
+  `CGINFO[LINT2]` 直接回读按钮号。当前实现把该查询落到
+  `INFO_UNSUPPORTED`/`INFO_MISSING`。
+  - `crates/yu-gfx/src/state.rs`:图层存在时返回 `extra["LINT"/"LINT2"]`
+    的整数;图层不存在返回 0(“没有按钮”),不再报 missing。
+  - 回归:`crates/yu-gfx/tests/info_query.rs::cginfo_lint2_reads_layer_button_number`。
+- `PRODUCT[COM=22]` 数组契约按调用点实测修正:`PINT` 是 token 文本
+  STR 数组(样本2 = 2914),类型码写入相邻 INT 数组(2915);
+  `PINT2/PINT3` 是词法状态/偏移,不是输出槽。`scenario_token_vars` 优先
+  按 `PINT`/`PINT+1`(同时接受官方运行时槽 = ysv id + 4),旧回退保留。
+- 回退 2026-11-21 曾加的桌面宿主硬编码启动画面链:官方启动画面不是
+  宿主特化,而是 `scenario/scenario_start.txt` 剧本驱动。
+
+**启动剧本证据(新增,详见 `docs/formats/v555-truth-2026-11-21.md` §11)**:
+- `scenario/scenario_start.txt`(sc.ypf)顺序:
+  `\CSEL` → `\NEXTON1` → `\DrawBG(logo_a,bg_black)` → `\WA(2200,,1,1)` →
+  fade → `\NEXTON3` → `\WA(800,,1,1)` →
+  `\DrawBG(Splashscreen_Shiravune_black,bg_black,250)` → `\WA(2000,,0,1)` →
+  `bg_effect_00` fade → `\DrawBG2(chui01,bgwipe99,1000)` → `\WA(2200,,1,0)` →
+  `\DrawBG2(chui02,bg_black,1000)` → `\WA(2200,,1,0)` → `\FOUT(800)` → `\TITLE`。
+- 当前运行时已装载该剧本(`TEXT[FILE]`/`PRODUCT[COM=23]`)、token 化
+  (`$2914/@2915`)、标签搜索/预执行(s60/s61 pc39..42)均执行;
+  `es.SCENARIO.PARSER`(s61 pc99)运行;300 tick 时 `@0x405=1`(GO 标志
+  已置位),但场景行计数停在文件尾(`@2883=106`),启动剧本的
+  `\CSEL`/`\DrawBG` 没有产出任何图层(`start60.json` 86 层中无
+  logo_a/chui0*,`CG[FILE]` 追踪也无这两个 key)。下一步用官方引擎
+  trace 对拍 `\CSEL` 宏与 `com_no.pos.SET`/`SearchLABEL` 的位置,再实现;
+  不得再用宿主特化绕过。
+
+**验证**:
+```bash
+cargo build -p yu-cli --no-default-features --features desktop
+cargo test -p yu-gfx --test info_query cginfo_lint2
+# → 1 passed
+yu-cli run <v555-2> --mode headless --frames 240 --patch gbk
+# → gfx.info.missing=0 gfx.info.unsupported=0(修前每帧数百)
+yu-cli run <v555-2> --mode headless --frames 1500 --patch gbk \
+  --json <tmp>/lint2_1500.json
+# → frame=1502 layers=108 passes=21,到达 ES.TITLE.*,无 Fatal
+```
+未执行任何 git 写操作。
+
+## 成果 V555-SCENARIO-TRIGGER (2026-11-21) · 场景启动链触发点取证与顶层 `_RINT` 修复
+
+**证据(官方 555 引擎 trace + RE)**:
+- 构建 `b02a4dc04ae`(`<main-exe>`,SHA-256
+  `9bcd33cf…`),`obj_global=0x872584`、`pc_off=0x20`、
+  `script_id_off=0x3c`;仅对 GO/GOSUB/RETURN/LABELINFO/TEXT/PRODUCT/WAIT
+  下断点,60s / 300k 事件。
+- 官方 seq 1:s281(`SYSTEM_START`)pc0 GO;seq 4:s22(`es_eris`)pc18
+  `GOSUB es.S.GO, ES.FIRST`;seq 602/605:s22 pc31/pc37
+  `GOSUB es._label.info.exist` → s193 pc475 `LABELINFO`;seq 609:
+  s22 pc42 `GOSUB ES.FIRST.LOOP` → s24(`es_first.yst`)。
+- 官方 seq 64515:s55(`es_scenario.yst`)pc13
+  `GOSUB es.SCENARIO.FLOW.INIT`;seq 105657:s57 pc15
+  `GOSUB es.Scenario.JumpLabel("SCENARIO_START_RELEASE")`;
+  seq 105666:s61 pc38 `GOSUB` → s60 pc1
+  `TEXT[FILE] scenario/scenario_start.txt`。
+- `PRODUCT`/`TEXT` 顺序:s56 pc8 COM=29 → pc19 COM=24 →
+  s60 pc6-8 `TEXT[FILE]`(逐 scenario 文件)→ s60 pc36 COM=23 →
+  s58 pc87 COM=22(逐行词法,37,735 次)→ JumpLabel → s60 pc1
+  `TEXT[FILE] scenario_start.txt`。
+- `ES.FIRST` 不是 `ysl` 标签;标签表只有 `ES.FIRST.LOOP`(s24 pc0)。
+  `ysl` 在 boot 由 `FUN_00463c7c` 一次性装载,`FUN_0046b5c8` 用
+  `FUN_0045124c` 解析硬编码 `SYSTEM_START`(exe 偏移 `0x1B799C`)。
+  `es.S.GO`/`es.SS.GO` 不走标签查询;真正的存在性检查是
+  `es._label.info.exist` = `LABELINFO[# EXIST LET]`。
+
+**根因与修复**:
+- `LABELINFO` 本身返回 1,但调用方 `IF @_RINT(1)` 恒读 0。根因在
+  `crates/yu-rt/src/other/gosub.rs`:三组 GOSUB 帧栈只存被调帧,
+  任务内第一次 GOSUB 的顶层 `RETURN` 没有调用方基帧承接
+  `ret_int/ret_flt/ret_str`。
+- 修复:任务起始的第一次 GOSUB 先清旧帧并压入一个
+  `GosubFrame::default()` 任务基帧,再压被调帧
+  (`other/gosub.rs:81-93`)。旧版不安装 `other`(精确 `yscm.version == 555`),
+  共享路径不变。
+- 回归:`crates/yu-rt/tests/fixture/other.rs::
+  other_runtime_top_level_return_survives_to_caller`。
+
+**验证**:
+```bash
+cargo test -p yu-rt --lib
+# → 131 passed; 0 failed
+cargo test -p yu-rt --test fixture
+# → 141 passed; 0 failed; 7 ignored(新增 other 用例)
+cargo test -p yu-gfx --test info_query
+# → 30 passed; 0 failed; 1 ignored
+YURIS_SAMPLE_ERIS_ROOT=<project-eris> \
+YURIS_SAMPLE_SDK0495=<sdk-0.495>/システム \
+cargo test -p yu-save --lib
+# → 31 passed; 0 failed
+PROBE_VM_DIAG= \
+cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+# → 无 Fatal;无 rt.cmd.unimplemented;layers=119/vis=26,
+#   停在 es_select2.yst pc130(语言选择输入循环)
+TRACE_ALL=1 \
+cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+# → f3 s57 pc13 → s61 pc81 → s60 pc1
+#   TEXT scenario/scenario_start.txt
+```
+> 编码:`<v555-2>` 的 ybn/引擎 lead 表是 **Big5**(见
+> §V555-ENCODING-BIG5);不再用 `PROBE_VM_PATCH=gbk`,本轮用显式
+> `PROBE_VM_PATCH=big5` 取证。**不改 `PatchKind::Auto`**:语言由游戏内
+> `\CSEL`/`ES.LANG.SET` 选择,auto 匹配是别的汉化版本用的。
+未执行任何 git 写操作。剩余未闭合见
+`docs/formats/v555-truth-2026-11-21.md` §11.6.6。
+
+## 成果 V555-TOKENIZER-CONTRACT (2026-11-21) · 官方 `PRODUCT[COM=22]` 词法器输出契约对齐
+
+**证据(REA/Ghidra,b3c02 `<main-exe>`)**:
+- `FUN_0045a874` @ `0x45a874`(4470 B)是官方剧本 DSL 词法器;逐 token
+  调 `FUN_0045baf8` @ `0x45baf8`。
+- `FUN_0045baf8` 写 INT 元素 8 字节:低 32 = 类型码,高 32 = 0
+  (`0x45b024`/`0x45b78e`/`0x45b1e0` … 均为 `[esp+8]=type,[esp+c]=0`);
+  文本写 STR 数组;token 数由 `FUN_00459490` 的 64 位返回在
+  `0x45b9cc` 写 `LET`。**没有位置/长度字段**。
+- 行尾 CR / `//` 注释 token:类型 **0**、文本 `"\r"`;空行(无 CR)
+  0 token;词/数字类型 `0x20`;`\`=0x33…`#`=0x39。
+- 本机对齐:`other/scenario.rs` 的 `EOL_CODE` 0x0d→0,空行 0 token,
+  注释 1 个 EOL token,无 CR 不再追加;`other/handlers/product.rs`
+  删除 `PRODUCT.COM=22.FIELDS` aligned-stub。
+
+**验证**:
+```bash
+cargo test -p yu-rt --lib scenario
+# → 7 passed
+cargo test -p yu-rt --lib
+# → 131 passed
+TRACE_CMD=1 \
+  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+# → f3 s57 pc15 → s61 pc81 → s60 pc1
+#   TEXT scenario/scenario_start.txt;ERR=0
+PROBE_VM_DIAG= \
+  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+# → 无 Fatal / 无 rt.cmd.unimplemented;aligned_stub 2→1;
+#   layers=119 vis=26,停在 es_select2 pc130(输入循环)
+```
+临时探针改动已回退(`probe_dialog` 无 `with_event_capacity`/EVENTS 打印/
+扩展过滤);未执行 git 写操作。
+
+## 成果 V555-ENCODING-BIG5 (2026-11-21) · 多语言编码:样本真值是 Big5,不是 GBK
+
+**证据(REA/Ghidra + 数据自证)**:
+- 官方 `<v555-2>`(`b3c02ab23bf`)与 `<v555-3>`(`b02a4dc04ae`)的
+  `DAT_0059b0c0` 256 字节 lead-byte 表实测为 **Big5**:
+  `0x81..=0x9F` / `0xA1..=0xFE` = 1,`0xA0`/`0xFF` = 0。
+  CP932 应为 `0x81..=0x9F`/`0xE0..=0xFC`;GBK 应为 `0x81..=0xFE`。
+- 样本 ybn 的 UI 字符串只有 Big5 能解:`A1 69 C5 40 A4 68 A1 6A`
+  →「【護士】」、`A1 69 A4 73 A5 D0 A1 6A` →「【山田】」;
+  CP932/GBK 均乱码或非法。此前 `PROBE_VM_PATCH=gbk` 是靠 GBK/Big5
+  前导区间重叠“碰巧”跑通,不是真值。
+- 场景文本按语言分目录:base `scenario/` = CP932、`sc_cn_scenario/`
+  = GBK、`sc_tw_scenario/` = Big5;Big5 构建应选 TW 数组(语言选择
+  逻辑仍待独立取证,见未闭合)。
+
+**语言选择的代码证据(脚本侧,不是 exe 推断)**:
+- `ES.LANG.SET`(s26 pc0–22)按 `@53[1]`(语言号)分三支:
+  - 0:`@1000=1,@1002=0,@1001=0`,`$1179[38][31]="cgsys/"`;
+  - 1:`@1000=0,@1002=1,@1001=0`,`$1179[38][31]="cgsys_cn/"`;
+  - 2:`@1000=0,@1002=0,@1001=1`,`$1179[38][31]="cgsys_tw/"`;
+  然后 `es.BT.TASK.INIT`。
+- 这是**游戏内可选语言**的真实入口(`\CSEL` → `ES.CSEL.SET` →
+  `es_select2` → `ES.LANG.SET`);编码/资源前缀随语言切换,不能用
+  exe lead 表替代语言选择。
+- 场景文本三数组 `$2868/$2869/$2870`(s60 pc1–3 `TEXT[FILE]`)与
+  `@1000/@1001/@1002` / `ES.LANG` 的选择路径 **尚未逐帧取证**。
+
+**通用能力改动(无 v555 特化)**:
+- **未改 `PatchKind::Auto`**(按主人裁决:auto 匹配是别的汉化版本用的;
+  本样本用显式 `PROBE_VM_PATCH=big5` 取证)。
+- `probe_dialog` 不再写死 `script/text = Gbk`,改走
+  `PatchSelection/PatchProfile`(显式 `big5|gbk|original`;Auto 保持原语义)。
+- `PRODUCT[COM=22]` 词法器 `tokenize(line, codec)` 按当前
+  `script_text_codec` 分类 lead byte;`VARINFO[SJISCODE]` 原本已按
+  script codec;表达式字符串字面量 `decode_string_literal_with(codec)`
+  已有 Big5 回归用例。
+
+**验证**:
+```bash
+cargo test -p yu-engine --lib patch
+# → 12 passed(Auto 未改,原用例不变)
+cargo test -p yu-rt --lib
+# → 131 passed(含 Big5 字面量/词法器用例)
+# 本样本显式 Big5(语言由游戏选择;此处只给执行 codec)
+PROBE_VM_PATCH=big5 TRACE_CMD=1 \
+  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+# → ERR=0;f3 s57 pc15 → s61 pc81 → s60 pc1
+#   TEXT scenario/scenario_start.txt
+PROBE_VM_PATCH=big5 PROBE_VM_DIAG= \
+  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+# → 无 Fatal / 无 rt.cmd.unimplemented;layers=119 vis=26
+```
+未执行 git 写操作。未闭合:三语言数组(`$2868/2869/2870`)与
+`ES.LANG.SET` 的**文本 codec 切换**路径尚未逐帧取证;`PatchKind::Auto`
+保持原样(不承担 Big5 识别)。
+
+## 成果 V555-TEXTFILE-PATH (2026-11-21) · TEXT[FILE] 路径规范化按前导表跳双字节(仅 555)
+
+**证据(REA/Ghidra)**:
+- 官方 `FUN_00464dac`(`<v555-2>` b3c02):遍历路径字节,
+  `DAT_0059b0c0[b] == 1` 时 `p += 2`(尾字节不参与任何 ASCII 变换);
+  否则仅当 `'@' < b < '['` 时加 0x20。
+- `TEXT[FILE]` 处理体 `0x452a0c` 的 `/`→`\` 使用同一张前导表跳步。
+- 旧版引擎没有多语言路径,`TEXT` 命令表也没有 `FILE` 槽;该语义只属于
+  555 独立运行面。
+
+**改动**:
+- `crates/yu-rt/src/semantics.rs`:新增 `TextMode`(`Attributes`/`FileArray`)
+  与 `TextInfoMode`(`Query`/`Inert`),由 `ysc_version == 555` 派生;
+  556/600 保持旧形态。TEXT/TEXTINFO 同名不同义只认这些语义字段,
+  不再看参数表有没有 `FILE`。
+- **共享 `text.rs` 恢复 c1549eb 原样**(`git diff` 为空):删除参数名分派、
+  `op_text_file`、`text_file_lines`、路径规范化与单测;旧版路径零改动。
+- v555 语义整体迁入 `crates/yu-rt/src/other/handlers/text.rs`:
+  `other_op_text_file`(整文件切行/字符串数组/`CLEAR`)+
+  `normalize_text_file_path`(前导字节跳 2;其余 `A..Z` 加 0x20、
+  `/`→`\`;尾字节 `0x41..=0x5A`/`0x2F` 原样)。
+- `other::handlers::dispatch` 按 `SemanticProfile::text == FileArray` 接管
+  `TEXT`,按 `textinfo == Inert` 接管 `TEXTINFO`(空处理体 no-op);
+  形态不匹配时交回共享 handler。
+- 夹具:两个 `TEXT[FILE]` 用例与 `TEXTINFO` 空签名用例迁入
+  `tests/fixture/other.rs`,并在 boot 后显式 `install_other_runtime()`;
+  共享 `fixture/text.rs` 不再保留 555 用例。
+- 共享层新增中性钩子:`Vm::clear_text()`;`open_asset` 可见性
+  `pub(super)` → `pub(crate)`(独立运行面复用同一读资产路径)。
+
+**验证**:
+```bash
+cargo test -p yu-rt --lib
+# → 137 passed
+cargo test -p yu-rt --test fixture
+# → 141 passed, 7 ignored
+cargo test -p yu-engine --lib patch
+# → 11 passed
+cargo test -p yu-gfx --test info_query
+# → 30 passed, 1 ignored
+YURIS_SAMPLE_ERIS_ROOT=... YURIS_SAMPLE_SDK0495=... cargo test -p yu-save
+# → 31 passed
+PROBE_VM_PATCH=big5 TRACE_CMD=1 \
+  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 60
+# → 无 Fatal / 无 unimplemented;f3 s60 pc1/2/3 TEXT scenario/scenario_start.txt,
+#   三数组 $2868/$2869/$2870 各 122 行
+```
+未执行 git 写操作。
+
+## 成果 V555-CSEL-PARAM (2026-11-21) · 启动链首个交互 CSEL 的参数/等待点取证
+
+**证据(脚本 + ABI)**:
+- `$0x37` = 系统变量 `_PSTR`(id 55,`dims=[17]`);`$0x3e` = `_RSTR`。
+- 病栋 2 标题宏 `es.BT.CG.SET`(s9 pc0–7)不调用 `_PSTR()`,而是把
+  `$0x37[1..7]` 原样拷进 `$0x552[btn][1..7]`;`s10 pc105` 再以
+  `CG[FILE=$0x4ce[...]]` 装载标题图。
+- 新增夹具 `other_gosub_pstr_is_visible_through_system_var_slot`:
+  `GOSUB PSTR1="HELLO"` → 被调方 `$_PSTR(1)` 读回 `"HELLO"`,证明
+  GOSUB 三组帧 → 系统变量槽位的参数链没有断。
+
+**诊断收口**:
+- 15 万条 `rt.undetermined` Verbose 是 trace 误用(PRODUCT 每次调用 /
+  COM=22 每行 / INT 槽号引用 / SAVE·LOAD MEM 优先 / FILEINFO CGFILE),
+  已改为专用码:`rt.product.trace`、`rt.param.slot`、`rt.mem.trace`、
+  `rt.fileinfo.trace`。`rt.undetermined` 只保留真正未取证的语义,
+  不再被逐调用日志淹没。
+
+**未闭合(CSEL 交互,黑屏的直接位置)**:
+- 标题场景文本 `scenario/scenario_start.txt` 第一条交互命令是 `\CSEL`
+  (第 5 行),之后才是 `\NEXTON1` / `\DrawBG` / `\CAUTION` / `\TITLE`。
+  当前 trace 停在 `es_select2.yst` 的 CSEL 等待循环(pc130),后续命令
+  未执行。
+- 调用参数已静态还原:`s70 pc918–921` 以
+  `PINT1=1,PINT2=-1,PINT3=350,PINT4=300` 调 `ES.CSEL.SET`;
+  `ES.CSEL.SET`(s36 pc113–121)把 `$_PINT(1..4)` 原样写进
+  `$0x49b[93][1..4]`,再 `BTDEF.LOAD`/`BT.DRAW`,随后进入
+  pc122–131 等待循环。循环条件要求 `$0x49b[93][2] != -1`,
+  选中分支把该格写 1 并调 `ES.CSEL.BTN.SEL.ON`。
+- 按钮任务链:`s55 pc11` 用 `es._task` 启动
+  `es.IDBtnTask` → 标签 `ES.SCENARIO.BtnLoop`(s42),
+  s42 每帧 `GOSUB es.BT.TASK.MAIN`(s13)。因此下一步不是查
+  logo/标题 CG,而是确认这个按钮任务是否在跑、是否写
+  `$0x49b[93][2]`。
+- 实参语义已加回归:`_PINT` 按**当前调用帧**读(嵌套 GOSUB 返回后
+  仍是外层 1/-1/350/300;`other_pint_survives_nested_gosub`),
+  `_PSTR` 按当前帧读(`other_gosub_pstr_is_visible_through_system_var_slot`)。
+  之前把 `$0x37` 误当全局参数区、以及“CSEL 读 PSTR”的猜测均已撤回
+  —— pc117–120 读的是 `$0x35`(`_PINT`)。
+- 待取证:`es.IDBtnTask` 的实时任务位置与 `$0x49b[93][1..4]` /
+  `@0x4c6` 实际值;`PROBE_VM_WAIT=1` 已能打印等待任务,下一步用它
+  区分“按钮任务没跑”还是“跑了但鼠标命中状态没更新”。
+
+**验证**:
+```bash
+cargo test -p yu-rt --lib
+# → 137 passed
+cargo test -p yu-rt --test fixture
+# → 143 passed, 7 ignored
+cargo test -p yu-engine --lib patch
+# → 11 passed
+cargo test -p yu-gfx --test info_query
+# → 30 passed, 1 ignored
+YURIS_SAMPLE_ERIS_ROOT=... YURIS_SAMPLE_SDK0495=... cargo test -p yu-save
+# → 31 passed
+```
+未执行 git 写操作。
+
+## 成果 V555-STARTUP-SKIP (2026-11-22) · 启动画面未发出 DrawBG/CG 的取证 + `_PINT` 可赋值
+
+**交互取证(桌面 `YU_CSEL_TRACE=1`)**:
+- 4 个任务存活:`es.IDBtnTask` s42 pc5、`es.IDSubTask` s55 pc129、
+  `es.IDSubTask2` s36 pc131、`SYSTEM` s22 pc48。
+- `@0x49b[93] = [0,1,-1,350,300,0…]`(CSEL 参数正确写入);
+  鼠标注入/人工点击后 `[93][2]` 未变,按钮任务在跑但没有命中。
+- 该现象与“CSEL 之后启动画面被跳过”是两件事;后者已用下面的
+  `YU_CSEL_SKIP` 单独隔离。
+
+**启动画面取证(`YU_CSEL_SKIP=1` 仅取证、非生产修复)**:
+- `--frames 1700/1900 --shot` 两帧都已是标题画面;说明 CSEL 之后的
+  logo/CAUTION 序列被快速穿过。
+- `YU_CG_FILE_TRACE=1` 记录 47,750 条 `CG[FILE]`,其中
+  `logo_a` / `chui` / `splashscreen` 命中 **0** 次 —— 不是纹理解码/
+  图层可见性问题,而是 `\DrawBG`/`\DrawBG2` 宏根本没被调用。
+- 300 tick 实测 `@0xb43 = 106`(行计数在文件尾),与
+  `docs/tasks/v555-startup-prompt.md` 记录的阻塞点一致;下一步修
+  `es_scenario_parser` 的行游标/`SearchLABEL`/`com_no.pos.SET`,
+  让文本从 `\CSEL` 后的 `\NEXTON1`/`\DrawBG(logo_a)` 继续执行。
+- 进一步 trace(`YU_GOSUB_TRACE=1`):`SearchLABEL("SCENARIO_START_RELEASE")`
+  返回 101;`com_no.pos.SET(-1,1,0,65)` 被调用;`s64 pc43` 分发到
+  `DrawBG`(s65 pc132);但 `DrawBG → SetParam`(s64 pc5)的 GOSUB
+  **实参全空**,`SetParam` 的 `_PINT(1..3)=0` → `$3063/$3064` 空;
+  s65 pc151 的绘制调用因此 PSTR 为空,**不发出任何 `CG[FILE]`**。
+  下一步是修宏参数槽传递(`SetParam` 的 `_PINT`/槽位来源),
+  需要官方 trace 或 REA 证据,不能靠猜。
+
+**代码修复(555 独立运行面)**:
+- `_PINT/_PFLT/_PSTR/_PFLG` 是手册 ○ 可赋值;555 剧本把它们当宏调用
+  参数区直接写(`es_eris.yst` pc245 写 `@_PINT(1)`,pc246/pc247 读回)。
+  共享路径原来“写入忽略 + 挂号”,现由 `other_sysvar_set` 接管写入
+  当前 GOSUB 帧;旧版未安装 other 时行为不变。
+- 新增夹具 `other_pint_write_updates_call_param_bank`。
+- 取证接口(不改变默认行为):`Engine::read_variable/read_sysvar/vm_time`、
+  `YU_CSEL_TRACE`、`YU_CSEL_SKIP`(仅取证)、`YU_CG_FILE_TRACE`。
+
+**验证**:
+```bash
+cargo test -p yu-rt --lib          # 137 passed
+cargo test -p yu-rt --test fixture # 144 passed, 7 ignored
+cargo test -p yu-gfx --test info_query # 30 passed, 1 ignored
+```
+未执行 git 写操作。
+
+**勘误（2026-11-22 晚）**：上文 `_PINT` 写入/`other_sysvar_set` 与
+“全局参数银行”实验已整体回退——它把 CSEL 外层实参覆盖掉，导致主任务
+提前 END/纯黑。当前语义恢复为：`_PINT/_PFLT/_PSTR` 读**当前 GOSUB 帧**，
+无全局 bank。真正修复启动宏参数的是下面两条通用改动：
+- v555 GOSUB 对 ERIS 旧式数组（`#`/`` ` ``）传**槽号**，`@` 普通数值
+  数组仍按值（`other/gosub.rs`）；
+- v555 允许前缀下标（`@1177[110,19]` 二维访问），由 `SemanticProfile`
+  门控（`value.rs`）。
+警告页 `chui01/chui02` 的分支依赖 `@1177[110,19]`，语言选择后已能进入
+`DrawBG2 → es.SP.CG`。
+
+## 成果 V500-FORMAT-CENSUS (2026-11-22) · YPF xxh32 / YSCF V500 与 0.500↔555 ABI 普查
+
+**样本**：`<v500-sample>`（真名见 `AGENTS.md` §1.2）。
+
+**YPF v500**:
+- `pac/bn.ypf`：`YPF\0` version=500，315 条，data_start=`0x3763`；
+- `ysbin/ysc.ybn` 载荷是单段 zlib（`78 DA`），csize=4115；
+- `nameHash=murmur2(name,0)`；`payloadHash=`**`xxh32(存储字节,0)`**；
+  抽验 `ysc/yst00034/yst00145/yscfg/yst00236` 5/5 与索引相等；
+- `crates/yu-vfs/src/ypf.rs` 新增 `HashAlg::Xxh32` 与 `xxh32`；
+  主算法不命中再按 xxh32 裁决，命中才接受；旧 YPF 主算法优先，行为不变。
+
+**YSCF v500**:
+- `ysbin/yscfg.ybn` 141B：宽 `+0x10`/高 `+0x14`、
+  `titleLen @ +0x58`、`title @ +0x5A`，文件恰好在标题末尾闭合；
+- `crates/yu-format/src/yscf.rs` 新增 `YscfLayout::V500`；
+  旧 New/Old/V292/V255 候选与裁决不变。
+
+**0.500 ↔ 0.555 ABI 普查**:
+- `ysc.ybn` 两者均 121 条、11102B；逐字节仅 3 处差异：
+  版本字段、`GRADATION` 参数 `kind`（500=`7`，555=`3`）；
+- `ysv.ybn` 系统槽 `0..999` **1000/1000 完全一致**
+  （kind/flag/file_id/ty/dims/init 全同）；`>=1000` 是作品变量
+  （500=3388 条，555=3373 条），不属于 ABI 差异；
+- 结论：0.500 可归入 121 槽命令表 + 0.495 系统 ABI 族，
+  但不能直接当 555；仍需独立 handler/`GRADATION` 差异覆盖。
+- 详细证据：`docs/formats/v500-abi-census-2026-11-22.md`。
+
+**运行状态**:
+- `<v500-sample>` 已能过 YPF/YSCF 装载进入 VM；
+- 仍卡在 0.500 handler 映射（`PRODUCT` 命令无处理器）；
+- 0.495 工程启动仍 `kind=original source=default`，无 Fatal。
+
+**验证**:
+```bash
+cargo test -p yu-vfs --lib          # 55 passed
+cargo test -p yu-format --lib yscf  # 6 passed
+```
+未执行 git 写操作。
+
+## 成果 V555-WINDOW (2026-11-22) · 双主 exe 编码裁决 + v555 过期窗口长度自定界
+
+**样本**：`<v555-sample>`（真名见 `AGENTS.md` §1.2；汉化数据 GBK）。
+
+**根因（两处独立）**:
+1. 工程根 `<main-exe>`（CP932 lead 表）与 `<chs-exe>`（GBK lead 表）
+   同时在位；旧 `static_codec_for_v555` 见“多主 exe 编码冲突”直接返回
+   `None` → `Auto` 回退 CP932。GBK 字面量 `d1 e0`（姓）在 CP932 下
+   `e0` 吞掉结束引号 → `s273 pc3` “字符串字面量未闭合”。
+2. 汉化把日文 3 字名改成 5 字 GBK 名时只更新了字符串记录头
+   （`4d 0c 00`，整条 15 字节），没有更新 12 字节窗口记录的
+   `length=11`；旧 `window_payload` 严格按 `length` 切片 →
+   `s273 pc13` `操作数越界 ... 窗口共 11`。pc216 同型（记录/窗口都短，
+   `b5`/`91` 悬空前导即截断证据）。
+
+**实现**:
+- `crates/yu-engine/src/patch.rs`：冲突时用工程自身 `0x4d` 字面量给
+  候选 lead 表打分（未闭合 +8、结尾悬空前导 +12；窗口内被截断的记录
+  整条跳过），唯一显著低分者生效，否则维持“不猜”；证据串列出两只
+  exe 与裁决结果。采样上限 512 脚本 / 32 MiB / 8192 条字面量。
+- `crates/yu-rt/src/semantics.rs`：新增
+  `WindowPayloadMode{Exact,RecordDelimited}`，仅精确 555 为后者；
+  556/600 与旧版保持 `Exact`。
+- `crates/yu-rt/src/tables.rs`：`window_payload_with_tail` 给出窗口 +
+  到下一窗口 offset/池尾的尾部；`window_offsets` 启动期排序去重。
+- `crates/yu-rt/src/expr.rs`：`window_literal_unclosed` 静态标记 +
+  `decode_self_delimited` 只对“首记录为 `0x4d` 且不在声明长度内闭合”
+  的窗口按界定符重解；正常记录逐字节保持严格路径。
+- `crates/yu-rt/src/vm.rs`：`fill_cmd` 在 555 门控下接入；补读成功发
+  Verbose `rt.window.length_stale`（每站点一次）；跳转槽不进入该路径。
+
+**验证**:
+```bash
+# 自动编码启动，无需 --patch gbk
+yu-cli run "<v555-sample>" --frames 90 --backend soft \
+  --shot "<tmp>/sample-f90.png" --log-level warn
+# frames ticked: 90；无 FATAL/UNIMP；截图=Whirlpool logo
+
+# 旧版 Auto 不变
+yu-cli run "<project-eris>" --frames 1 --backend soft --log-level info
+# patch: kind=original source=default execution=cp932 ...
+
+cargo test -p yu-engine --lib                                    # 70 passed
+cargo test -p yu-rt --test fixture --no-default-features         # 144 passed
+cargo test -p yu-gfx                                             # 通过
+cargo check -p yu-rt -p yu-engine --all-targets                  # 通过
+```
+档案：`docs/divergences/DIV-RT-068-v555-stale-window-length.md`。
+未执行 git 写操作。
+
+## 成果 OLDSTDLIB-TEXT-GFX (2026-11-23) · 旧代 stdlib 行末清缓冲与 WebP 资产能力
+
+**样本**：`<v555-1>`、`<v555-pc>`（真名见 `AGENTS.md`）。
+
+**文本第二句越界**：
+- 根因：旧代 stdlib 的 `es.TX.OUTPUT.LINEEND` 在脚本侧自行插入
+  C/R/P/Z；引擎侧三个 0.555 构建的 `RETURNCODE`
+  (`0x44b920`/`0x44b9e4`/`0x44b824`) 只写 `'E'` 并无条件置
+  `state+0x15 = 1`，泵在任务恢复时经 `FUN_004047c4 → FUN_0046b32c`
+  清 `_TEXT`/`_TEXT_FLAG`。内核旧路径沿用 0.495 形态（自动追加 C/R/P，
+  清缓冲只在手动模式置位），标志流跨行累积，`BUFSET.SIZE` 的
+  `@5709 = len - @5606 + 1` 在后续行进入负值空转 → 弹
+  「テキスト内部エラー」+ `END`。
+- 修法：`SemanticProfile::returncode` 新增
+  `ReturnCodeMode{Legacy,EndOnly}`；精确 555 走 `EndOnly`（只写 E +
+  无条件 `clear_pending`），释放路径已有清缓冲消费。旧版默认不变。
+- 实测：交互连续推进多句无内部错误、主任务不再 END（主人确认）。
+
+**WebP 资产与精灵链**：
+- 语料自证：`<v555-1>` 的 CG 包有 29,502 个 `.webp`（0 个 bmp/jpg/gif）；
+  0.555 官方探测函数 `FUN_0043d81c` 的扩展名分支为
+  `1=.bmp / 2=.png / 3=.jpg / 4=.webp`。
+- 根因：`image` 未启用 webp feature，候选链只有
+  `.png/.bmp/.jpg/.gif/.psb`；`CG[FILE]` 资产 miss ⇒ COPY2 目标快照无
+  显示矩形 ⇒ `CGINFO[SX/SY]` 返回 0 ⇒ `es.CGACT_SIZE` 判尺寸不足，
+  把显示层写成屏外 `999999999`，SIZE/TID 链整条跳过 ⇒ 只余窗口 UI。
+- 修法（通用能力，不做版本门控）：core 打开 `image/webp`；
+  `yu-rt::image::pixel_size` 解析 VP8/VP8L/VP8X 头；
+  渲染端 `TextureStore::candidates` 与 VM `resolve_asset_size`
+  在码表候选后通用追加 `.webp`；`ImageFormat::Webp` 仅作能力名，
+  不进入任何 `yscfg` 码表。
+- 实测：进入正文背景/立绘恢复（主人确认）。
+
+**验证**：
+```bash
+cargo test -p yu-rt --lib                                  # 153 passed
+cargo test -p yu-rt --test fixture --no-default-features   # 144 passed, 7 ignored
+cargo test -p yu-rt --test corpus                          # 11 passed
+cargo test -p yu-gfx                                       # 205 passed
+cargo test -p yu-render-core --lib                         # 29 passed
+cargo build -p yu-rt -p yu-gfx -p yu-render-core \
+  -p yu-backend-soft -p yu-backend-wgpu -p yu-engine \
+  -p yu-host-desktop --all-targets                         # 通过
+cargo build -p yu-cli --no-default-features --features desktop --all-targets
+                                                           # 通过
+```
+
+**环境限制**：`cargo build --workspace --all-targets` 在本机被
+`libmimalloc-sys` 的 `cl.exe C1083` 挡住——cargo registry 位于非 ASCII
+用户目录（`C:\Users\…\.cargo`），`cl` 打不开该路径；与本次改动无关。
+
+档案：`docs/divergences/DIV-RT-069-returncode-clear-semantics.md`、
+`docs/divergences/DIV-GFX-092-webp-asset.md`。
+
+## 成果 EXPORT-TEXT (2026-11-23) · 跨平台文本/角色表导出(翻译 hook 的输入)
+
+> 背景:555 剧情正文外置(`scenario/*.txt` / `sc_cn_` / `sc_tw_`,见
+> `docs/formats/v555-commercial.md` §13),运行时 hook 需要一套稳定坐标的
+> 原文表;此前只有 `yu-format/examples/unpack_text.rs` 的取证脚本,不能作为
+> 跨平台产品入口。
+
+### 1. 落位
+
+- 库:`crates/yu-engine/src/export.rs`(`yu_engine::export`,纯 std + `yu-format`
+  / `yu-vfs`,不含桌面/Android API)。桌面、Android、serve 可调用同一份。
+- CLI:`yu-cli export <project-root> [out-dir] [--text-codec auto|cp932|gbk|big5]
+  [--script-key HEX] [--data PATH] [--no-literals]`。
+  缺省输出 `<project-root>/export-text`。
+- 测试:`crates/yu-engine/tests/export.rs`(真样本由 `YURIS_SAMPLE_ERIS_ROOT` /
+  `YURIS_SAMPLE_V555_ROOT` 提供;缺样本显式 SKIP,`YURIS_REQUIRE_SAMPLES=1`
+  时失败)。
+
+### 2. 导出内容与稳定坐标
+
+| 文件 | 来源 | 坐标 |
+|---|---|---|
+| `text.csv` | `yst%05d.ybn` 的 `WORD` 载荷 | `script_id + pc` |
+| `literals.csv` | `M` 形字符串常量(排除 `es.*`/资源路径/二进制/标签名) | `script_id + pc + window + segment` |
+| `scenario.csv` | `scenario` / `*_scenario` 下的 `.txt` 台词宏/裸文本 | `variant + 文件 + 行号 + seq` |
+| `characters.csv` | 含 `es.CHAR.NAME` 结构的定义脚本(路径只作候选收窄) | `variant + table + 定义顺序` |
+| `text/` `scenario/` | 人读副本(UTF-8) | — |
+
+- 全部 CSV 为 UTF-8 + BOM;`manifest.json` 无 BOM,含 codec 裁决分数、脚本密钥
+  来源、计数、`skipped` / `warnings`。
+- 文本域 codec:显式值优先;`auto` 先采样 `WORD`,没有 `WORD`(555 框架脚本)
+  再采样基准剧本文本 / 普通脚本字符串常量(只收非 ASCII 占比 >=30% 的串),
+  平局或出现全角假名回退 CP932(细则见 §4 的误判修正)。外置剧本按目录变体
+  固定:`sc_*cn*` = GBK、`sc_*tw*` = Big5、`scenario` = 文本域 codec。
+- 角色表:按**结构**识别(`es.CHAR.NAME` 调用且同组至少两段非方法字面量),
+  不依赖文件名;`es_charname.yst` 是框架函数(排除)。`display` / `name` 取前
+  两段字面量,`es.CHAR.NAME.MARK.SET` 单独导出 `characters_marks.csv`。
+- 输出目录里含 `manifest.json` 的目录不会被当作剧本源(避免二次运行把上次
+  的 `scenario/` 再导一遍);本次 `out-dir` 在工程内时同样跳过。
+
+### 3. 验证原始结果
+
+```bash
+cargo test -p yu-engine --test export -- --nocapture
+# running 2 tests
+# test eris_export_word_text_matches_corpus ... ok
+# test v555_export_external_scenario_and_characters ... ok
+
+cargo run -p yu-cli --no-default-features --bin yu-cli --   export <v555-2> <tmp>/export-v555
+# export: scripts=313 text=0 literals=17689(skipped 57354)
+#         scenario=18615(198 files) characters=55(3 variants) codec=cp932(auto)
+
+cargo run -p yu-cli --no-default-features --bin yu-cli --   export project-eris <tmp>/export-eris
+# export: scripts=136 text=464 literals=3520 scenario=0(0 files)
+#         characters=4(1 variants) codec=cp932(auto)   ← userdefine/jp_0002.txt
+```
+
+- `<v555-2>`:三语变体各 6,205 条台词;`text=0` 是该版本框架脚本没有 `WORD`
+  (正文外置)的预期结果,不是静默失败;角色表 11(base)+ 中文 11 + 繁中 11
+  + 其余条目共 55。
+- ERIS:`WORD=464` 与既有 `unpack_text` 交叉核对一致;角色表在
+  `userdefine/jp_0002.txt`(不是 `キャラ名定義`),结构识别解出 4 个
+  (`優理`/`枝理`/`きゅーたろー`/`恵一`);确实没有定义表时才写 warning。
+- 所有导出行抽检 `U+FFFD = 0`(含 GBK/Big5 台词与角色名)。
+
+### 4. 扩展/勘误(2026-11-23 · 第二样本 `<v555-pieces>`)
+
+- **裸文本与命令后行内文本**:该样本剧本 DSL 不是 `\LC("…")` 包裹,而是
+  `\VO(id)【名字】「…」` 或裸行;原实现只认 `L*` 宏,导致
+  `scenario_files=296` 但 `scenario_units=0`。现在 `scenario.csv` 增加
+  `kind` 列:`macro`(台词宏)/ `text`(裸文本或行内文本,`macro` 列记前导
+  命令名或 `-`)。
+- **codec auto 采样扩展(含误判修正)**:原实现只采样 `WORD`;555 框架脚本
+  没有 WORD,且首批脚本的字符串常量多为 ASCII(路径/方法名),两种 codec
+  得分都被压在 `valid_ratio` 上,把 GBK 工程误判成 CP932。现在顺序:
+  `WORD` → 基准语种剧本文本 → 普通脚本字符串常量;采样只收非 ASCII 字节
+  `>=4` 且占比 `>=30%` 的串。否则英文行里夹 `【】“”`(0x817A 被 GBK 当汉字)
+  会让 GBK 靠 han 加权险胜,把 `<v555-2>` 的英文/CP932 标点误判成 GBK。
+  另加安全网:CP932 解码全角假名占比 `>=10%` 时强制 CP932。
+  结果:`<v555-pieces>` `cp932(4.346) vs gbk(5.794)` → `gbk(auto)`;
+  `<v555-2>` `cp932(5.597) vs gbk(5.617)` → 平局回退 `cp932(auto)`;
+  ERIS `cp932(5.836) vs gbk(5.965)` → 平局回退 `cp932(auto)`。
+- **相邻引号串拆分**:`M` 载荷里可能连续存多个引号串
+  (`"名字""注释"`);原实现取第一个到最后一个引号之间的全部字节,把注释
+  并进名字。现在按引号段拆分,`characters.csv` 的 `U+FFFD` 从 25 降为 0。
+
+验证原始结果:
+
+```bash
+cargo run -p yu-cli --no-default-features --bin yu-cli --   export <v555-pieces> <tmp>/export-pieces
+# export: scripts=285 text=0 literals=20493(skipped 67080)
+#         scenario=39999(296 files) characters=247(1 variants) codec=gbk(auto)
+# characters.csv: U+FFFD=0;例 `【晃司＠ロックなおじさん】 | 摇滚大叔`
+# scenario.csv: 例 `base,scenario/0_all_000.txt,23,text,-,0_ALL_000,SJ_ALL_01,gbk,很久很久以前，在天空之上。`
+```
+
+### 5. 通用性普查(2026-11-23 · 7 个真实作品)
+
+同一份 `yu-cli export` 在既有样本上的结果(全部自动取钥成功):
+
+| 占位符 | 引擎 | 文本主路径 | `text` | `scenario` | 角色表 |
+|---|---|---:|---:|---:|---:|
+| project-eris | 0.495 | `WORD` | 464 | 0 | 4 |
+| `<v479-x>` | 0.479 | `WORD` | 33,984 | 0 | 214 |
+| `<v481-x>` | 0.481 | `WORD` | 39,625 | 0 | 139 |
+| `<v488-x>` | 0.488 | `WORD` | 6,185 | 0 | 20(`cp932+tunnel`) |
+| `<v494-x>` | 0.494 | `WORD` | 13,220 | 0 | 56 |
+| `<v500-relirium>` | 0.500 | 外置剧本 | 0 | 47,257(244 files) | 202 |
+| `<v555-pieces>` | 0.555 | 外置剧本 | 0 | 39,999(296 files) | 247 |
+| `<v555-2>` | 0.555 | 外置剧本 | 0 | 18,615(198 files) | 55(3 变体) |
+
+结论:
+
+- **编译脚本的 `WORD` 路线在 0.479–0.494 通用**;0.500/0.555 正文外置,
+  `WORD=0` 是结构事实,不是漏导。
+- **外置剧本不是 555 专属**:`<v500-relirium>` 也是 `scenario/*.txt`(244 文件)。
+- **角色表按结构识别在 7/7 个作品命中**;`<v488-x>` 的人名用反引号
+  `` `【…】` `` 定界并含 `sjis_ext.bin` 扩展字,补上“三种引号 + 隧道表”
+  后解出 20 个(详见 §6)。
+- 仍不覆盖:CSV/CSVINFO 外置文本表、UTF-8 工程、V2(200<v<300)脚本的
+  文本窗口实测、`sjis_ext.bin` 隧道码回解、非 `scenario` 命名的外置剧本目录。
+
+## 成果 V555-FILEINFO-WEBP (2026-11-23) · FILEINFO[CGFILE] 去掉版本门控并补 `.webp` 扩展名
+
+- **问题**:`FILEINFO[CGFILE=基名 EXIST=1 LET=@x]` 对纯 `.webp` 资产
+  返回 0;渲染端能解码同一资产,但脚本可见的存在性查询失败。
+- **取证**:
+  - 0.495 `0x44286c`:CGFILE(kind 2)置 `ebx=3`,EXIST 分支
+    `0x44298a` → `0x442c7f`,先试原路径再按
+    `.png/.bmp/.jpg/.gif/.psb` 探测(表 `0x8079ec..0x807a0c`);
+    ⇒ `yscm.version == 555` 门控没有语义依据。
+  - v555 `b02a4dc04ae 0x43eca8`:CGFILE 与 FILE/SOUNDFILE 同样走
+    `FUN_0043f770`;图像扩展名表 `0x878a00..0x878a28` 含 `.webp`。
+- **修法**:`crates/yu-rt/src/vm/handlers/file_io.rs` 删除
+  `version == 555` 门控;`cg_file_exists` 在 yscfg 扩展名序之后
+  **通用追加 `.webp`**(不按版本判断,旧语料不含该格式)。
+- **回归**:
+  - `fileinfo_cgfile_probes_webp_without_version_gate`(夹具 ysc=495;
+    纯 WebP=1、缺失=0、显式 `.webp`=1、旧 png 序=1);
+  - `cargo test -p yu-rt --test fixture`(145 passed / 7 ignored);
+  - `cargo test -p yu-rt --lib`(153 passed)。
+- **文档**:`docs/divergences/DIV-RT-070-fileinfo-cgfile-webp.md`;
+  `docs/formats/v555-semantic-census-2026-11-23.md` §2.3 标已修。
+
+### 6. 角色名注册:静态 + 隧道 + 运行时验证(2026-11-23)
+
+> 触发:主人指出“脚本肯定要读角色,应该会注册;能不能直接拿”。结论是
+> **可以**,而且有两条独立通道。
+
+**开源工具怎么处理**:
+
+- vnforge(`VNForge.Engines.YuRis/Text/`):把 `GOSUB ES.CHAR.NAME` 的每个
+  非空字面量参数当作一个 `Name` 文本单元;`ExpressionStrings` 接受
+  `"…"`、反引号 `` `…` ``、`'…'` 三种引号;`SpeakerMarkers` 用
+  `es.CHAR.NAME.MARK.SET` 注册的 `「『（` 拆“名字 + 台词”。
+- RxYuris / YU-RIS-Script-Editor / YURIS_TOOLS 未检索到角色名专用逻辑,
+  以 `WORD`/选项为主。
+- 事实记录见 `docs/references/open-source-tools.md` §2.6(未声明许可,
+  仅事实参考)。
+
+**`<v488-x>` 的注册表(实测)**:
+
+- 静态:`userdefine/キャラ名定義.txt`(s79)pc3–22 是
+  `GOSUB "es.CHAR.NAME"`,display/name 用**反引号**括起;字符落在
+  `sjis_ext.bin` 隧道里。补上三种引号 + 隧道表后解出 20 个名字
+  (`【夏海铃】`/`【秋岛日和】`/…),`U+FFFD=0`。
+- 运行时:boot 跑 600 帧后,`$1671` / `$1672` 是长度 21 的 STR 数组
+  (`[0]` 空,`[1..20]` = 20 个注册名);`@1670` = 20。
+  `--runtime-characters` 输出 `characters_runtime.csv`(slot/index/value/var)。
+
+**实现**:
+
+- `yu-engine::export`:三种引号定界符;CP932 路线自动加载
+  `sjis_ext.bin`(`patch::load_tunnel`)回解;`--runtime-characters`
+  (缺省 600 帧)boot 后按静态名匹配 STR 数组,写 `characters_runtime.csv`;
+  boot 失败只 warning,不影响静态导出。
+- `manifest.json` 增加 `text_tunnel` 与 `runtime_character_*` 计数。
+
+**验证原始结果**:
+
+```bash
+cargo run -p yu-cli --no-default-features --bin yu-cli --   export <v488-x> <tmp>/v488 --runtime-characters
+# export: scripts=151 text=6185 literals=27587(skipped 48519)
+#         characters=20(1 variants) codec=cp932(auto+tunnel)
+# characters_runtime.csv: slot=1671/1672, 40 行, 例 `1671,1,【夏海铃】,$1671`
+
+cargo run ... export <project-eris> <tmp>/eris --runtime-characters --runtime-ticks 300
+# characters_runtime.csv: `1650,1,優理,$1650`
+
+cargo run ... export <v555-2> <tmp>/v555 --runtime-characters --runtime-ticks 300
+# characters_runtime.csv: `1824,1,【Big Sister】,$1824`
+```
+
+### 7. `translate.json` 导出模式(2026-11-23)
+
+> 主人指定:CSV 不符合翻译规范;需要只含**角色 + 正文**的 `translate.json`,
+> 不要 `literals` 等其他字面量。
+
+**入口**:
+
+```bash
+yu-cli export <project> [out-dir] --format translate-json
+# 或库调用 ExportOptions { format: ExportFormat::TranslateJson, .. }
+```
+
+**输出**:只写 `translate.json`(UTF-8,无 BOM);不写 `text.csv` /
+`literals.csv` / `scenario.csv` / 人读副本。
+
+**结构**:
+
+```json
+{
+  "schema": "yuris-translate-1",
+  "meta": {
+    "project_root": "...", "data_root": "...",
+    "text_codec": "cp932", "text_codec_source": "auto", "text_tunnel": false,
+    "script_key": "D3 6F AC 96", "script_key_source": "rx-yuris:header",
+    "counts": { "characters": 4, "word_units": 464, "scenario_units": 0, "text": 464 }
+  },
+  "characters": [
+    { "key": "character:base:data\script\userdefine\jp_0002.txt:0",
+      "variant": "base", "table": "data\script\userdefine\jp_0002.txt",
+      "index": 0, "display": "優理", "name": "優理", "codec": "cp932",
+      "display_translation": "", "name_translation": "" }
+  ],
+  "text": [
+    { "key": "word:s123:pc0", "source": "word", "script_id": 123,
+      "script_path": "data\script\userscript\e-mote\jp_0057.txt",
+      "pc": 0, "unit": 0, "line": 1, "codec": "cp932",
+      "text": "※", "translation": "" },
+    { "key": "scenario:cn:sc_cn_scenario/saku_01_00.txt:56:0",
+      "source": "scenario", "variant": "cn", "file": "...", "line": 56, "seq": 0,
+      "kind": "macro", "macro": "LC", "scene": "saku_01_00", "label": "RP_ona001",
+      "codec": "gbk", "text": "…", "translation": "" }
+  ]
+}
+```
+
+**验证原始结果**:
+
+```bash
+cargo run ... export project-eris <tmp>/eris --format translate-json
+# export(translate-json): characters=4 text=464(word 464 + scenario 0) codec=cp932(auto)
+
+cargo run ... export <v555-2> <tmp>/v555 --format translate-json
+# export(translate-json): characters=55 text=18615(word 0 + scenario 18615) codec=cp932(auto)
+
+cargo run ... export <v488-x> <tmp>/v488 --format translate-json
+# export(translate-json): characters=20 text=6185(word 6185 + scenario 0) codec=cp932(auto+tunnel)
+```
+
+- 三类 key 均唯一(测试断言 `len(set(keys)) == len(keys)`)。
+- 角色 55 / 4 / 20 与 CSV 模式一致;正文 464 / 18,615 / 6,185。
+- `translation` / `display_translation` / `name_translation` 全为空串,供翻译回填。
+- 回归:`cargo test -p yu-engine --test export` 3 passed(新增 JSON 模式用例)。
+
+### 8. 翻译 skill(2026-11-23)
+
+> 目标:把“角色统一 + 剧情翻译 + 校验规则”固化成可随仓库分发的 AI skill,
+> 输入就是 `--format translate-json` 的产物。
+
+**位置**(项目内、可分发,未进 `.gitignore`):
+
+```text
+.agents/skills/yuris-translation/
+├── SKILL.md
+├── references/schema.md
+├── references/style-guide.md
+└── scripts/validate_translate.py
+```
+
+**规则要点**:
+
+- 先翻 `characters`,建立 `(variant, name) -> 译文名` 词汇表;正文所有
+  `【名字】` / `名字「…」` 必须用同一译名(校验脚本强制比对)。
+- 只填 `translation` / `display_translation` / `name_translation`;
+  `key`/`meta`/`codec`/坐标不可改。
+- 不合并/拆分正文条目;保留 `
+`/`
+`/`%s`/`$VAR` 等控制符;
+  保留 `【】「」『』（）` 标记。
+- `cn` = 简体(通常 GBK),`tw` = 繁体(通常 Big5);`cp932` 条目翻中文需要
+  GBK/Big5 补丁或 CP932 载体字/隧道方案,不能静默产出不可编码文本。
+- 长度目标 ≤1.5×原文;>2× 校验 warning。
+
+**校验脚本实测**(`translate.json` 来自 ERIS demo):
+
+```bash
+python .agents/skills/yuris-translation/scripts/validate_translate.py   target/translate-eris/translate.json
+# summary: characters=4 text=464 errors=0 warnings=472   (空模板,只有 warning)
+
+# 填入 `優理 -> 优理` 并按 cp932 检查:
+# ERROR text word:s135:pc76: U+4F18 ('优') is not encodable in cp932
+# summary: errors=1
+
+--allow-unencodable  -> errors=0,warning 保留
+--codec gbk          -> errors=0
+# 故意把说话人写成 【優理】 而词汇表是 优理:
+# ERROR text word:s123:pc0: speaker '優理' != glossary '优理'
+```
+
+**分发**:
+
+- ZCode 会从项目 `.agents/skills/` 自动发现(已出现在可用 skill 列表);
+- 也可整目录复制到其它 AI 工具的 skills 目录,或复制到 `~/.agents/skills/`
+  全局使用;
+- 工作流文档:`docs/translation-workflow.md`;README 增加“翻译流程”小节。
+
+## 成果 V555-MEM99999 (2026-11-23) · SAVE[MEM=99999] 的 0..499 内存槽打包
+
+- **取证**:
+  - v555 `SAVE 0x44b874`(b02a):MEM 参数值 99999 → `FUN_0044d82c()`;
+    `return 0`,不再走 FILE/普通内存槽。
+  - `FUN_0044d82c 0x44d82c`:12 字节头
+    `0,1,0u16,packed_total,unpacked_total` + 500 条
+    `raw_len|comp_len|zlib(level1)`;空槽 0/0 不写数据。
+  - `DAT_00872164` 选压缩层(0=zlib,非 0=YSSnp);该全局在 555 构建里
+    位于 BSS(初值 0),全量反编译只有读点、没有写点 ⇒ 按 zlib。
+    `DAT_0059b6f8`(存档容器 Snappy 层)是另一条路径。
+  - 官方 exe 内除本函数外没有 `DAT_0086a03c` 的直接消费者;
+    `LOAD[FILE DNO=1024]` 的 `FUN_004453f4` 读同型**文件**。
+    > **2026-11-23 勘误**:该同型文件就是玩家存档 DNO=1024 的
+    > 500 槽内存包;下一次 `SAVE[FILE]` 会写入,见文末
+    > `SAVE-MEM-PACK-DNO1024`。
+  - 语料:每个 v555 作品各 1 组真实调用
+    (`<v555-1>` s18 pc307、`<v555-pc>` s31 pc402、2.1MB 样本 s33 pc329)。
+- **修法**:`yu-save::SaveState::pack_mem` 生成官方格式并存入
+  `packed_mem`;`SaveHost::pack_mem` 契约;VM 的 `SAVE[MEM=99999]`
+  调宿主,不再落 Unimplemented,也不把 99999 当普通槽。
+  `LOAD[MEM=99999]` 官方无分支,保持未支持。
+- **回归**:
+  - `mem_99999_pack_matches_official_layout`(头/总长/500 条/空槽/
+    zlib 解包逐槽对拍);
+  - `save_mem_99999_packs_memory_slots_instead_of_slot_99999`
+    (pack 一次、普通槽仍走 save_mem、不刷文件);
+  - `cargo test -p yu-save` 32 passed(含样本环境);
+  - `cargo test -p yu-rt --test fixture` 146 passed / 7 ignored。
+- **文档**:`docs/divergences/DIV-RT-071-save-mem-pack.md`。
+
+## 成果 V555-TEXT-OUTPUT (2026-11-23) · `_`/`WORD` 输出折空格与上限、`TEXT[CLEAR]` 时机
+
+- **取证**:
+  - `_`:0.495 `0x4567c0` / v555 `0x455cd8`;非前导 `<0x20`/`>0x7E`
+    → 写 `0x20`(`0x4568c9..0x4568ea` / `0x455dd9..0x455dfc`);
+    前导字节连尾字节原样。
+  - `_` 上限:`pos+len >= 0x1FFE` → `0x18e70` 返回 -1
+    (`0x456882` / `0x455d9a`);源串 `len > 0x400` → `0x18e8e`
+    (`0x45688e` / `0x455da6`)。
+  - `WORD` 上限:`pos+len > 0x1FFE` → `0x18e70`
+    (v555 `0x45854d..0x458557`)。
+  - `TEXT[CLEAR]`:v555 `0x452a0c` 打开失败 `:61-64` 直接 return -1;
+    成功后才 `:134-139` 置 `state+0x15` + `FUN_00469f9c`。
+- **修法**:
+  - `TextState::fold_text_out_bytes` + `op_text_out` 折叠/上限,
+    `op_word` 缓冲上限;超限报 `rt.text.out.limit` 并让出。
+  - v555 `TEXT[FILE]`:打开失败不清;成功打开后执行 CLEAR;
+    无 FILE 的 CLEAR 形态仍清。
+  - `FONT` 复核:gfx 已实现 NAME/NO/BNO(8 样式槽 + `yu-font`
+    请求),本轮不改 VM 数值镜像;先前 P1 判断已勘误到 census §4.3。
+- **回归**:
+  - `text_out_fold_keeps_lead_pairs_and_spaces_controls`;
+  - `text_out_folds_control_bytes_and_preserves_lead_pairs`;
+  - `text_out_rejects_source_over_0x400_and_buffer_over_0x1ffd`;
+  - `word_rejects_buffer_over_0x1ffe`;
+  - `text_555_missing_file_does_not_clear_text_buffer`;
+  - `text_555_file_fills_let_string_array`(成功装载后 `CLEAR=1` 清 `_TEXT`);
+  - `cargo test -p yu-rt --lib` 154 passed;
+  - `cargo test -p yu-rt --test fixture` 150 passed / 7 ignored;
+  - `cargo test -p yu-rt --test corpus` 11 passed;
+  - `corpus_golden` 4 passed。
+- **文档**:`docs/divergences/DIV-RT-072-text-output-fold-limit.md`、
+  `DIV-RT-073-text-file-clear-order.md`;census §2.2/§4.2/§4.3 已更新。
+
+## 成果 V555-LET-SYSVAR / LOAD-DNO1024 (2026-11-23) · LET 系统变量写侧与 500 槽打包读取
+
+- **取证**:
+  - `LET` v555 `0x443988`(`b02a4dc04ae`;游戏构建同族调用 `0x4446d0`):
+    - id `0x0f _DROPFILE_NUM` → `DAT_008724ac`;
+    - id `0x32 _INT` → 校验目标变量 int 后按操作符表写变量表
+      (非 int/未声明 → `0x1a6c6`);
+    - id `0x35 _PINT` → 当前 GOSUB 帧 `+0x10 + (n-1)*8`,按操作符表写;
+    - id `0x93..0x113`(含 `_MOUSE_L`)→ `FUN_00444750` 写 64 位计数表,
+      按当前物理 down 状态钳制(与 0.495 `FUN_00447014` 同型)。
+  - `LOAD[FILE DNO=1024]` v555 `0x4447c8` 文件分支:`DNO==0x400`
+    → `FUN_004453f4`,读 12 字节头 + 500×(`raw_len|comp_len|zlib`),
+    填 `DAT_008670c0[0..500]`,不写 `LET`;缺块报 `0x18ede` 后 `return 0`。
+  - 语料实证:`<v555-1>` s70 pc410/pc502 `LET @147=3`;`es_saveload.yst`
+    (`<v555-kuro>` s33)pc412 `LOAD FILE=$2216 DNO=1024 LET=@2218`。
+- **修法**:
+  - 按钮族 `LET` 写接 `InputState::set_counter`(`Counter::write` 钳制);
+  - `other::State.drop_file_num` 镜像;`PRODUCT[COM=21/24]` 枚举同步;
+  - `_INT`/`_PINT` 写按变量表/GOSUB 帧 + `compound` 操作符;`_INT`
+    读侧补标量元素 0;`_DROPFILE_NUM`/`_INT`/`_PINT` 仅 `other` 运行面;
+  - `SaveHost::load_mem_pack` / `SaveState::load_mem_pack`;VM 文件分支
+    `DNO==1024 && MEM 缺省` 直接走打包读取,不落通用单块,不写 `LET`。
+- **回归**:
+  - `let_mouse_button_writes_the_input_counter`;
+  - `let_dropfile_num_writes_the_sysvar_mirror`;
+  - `let_int_writes_the_target_variable_slot`;
+  - `let_pint_writes_the_current_gosub_frame_arg`;
+  - `load_mem_pack_reads_official_500_slot_layout`;
+  - `load_file_dno_1024_uses_the_mem_pack_host`;
+  - `cargo test -p yu-rt --lib` 158 passed;
+  - `cargo test -p yu-rt --test fixture` 155 passed / 7 ignored;
+  - `cargo test -p yu-save` 33 passed;
+  - `cargo test -p yu-rt --test corpus` 11 passed;`corpus_golden` 4 passed。
+- **文档**:`DIV-RT-074-let-system-var-writes.md`、
+  `DIV-RT-075-load-file-dno1024-mem-pack.md`;census §4.5/§4.7/§5 已更新。
+- **存档互通发现(未闭合)**:
+  - `<v555-1>` 官方备份 `save50001.sd` 有 DNO=1024 嵌套容器块
+    (`inner_len|compressed_len|zlib(inner YSSD)`);本内核写出的
+    `save50001.sd` 没有该块;
+  - `<v555-kuro>` 的 `save70000.sd` 也没有 DNO=1024;官方 `LOAD` 缺块时
+    报 `0x18ede` 后继续,但依赖该块的数据无法恢复;
+  - 本轮只实现官方 `FUN_004453f4` 的 500 槽打包读取,**SAVE 侧写
+    DNO=1024 的调用点未定位,不猜格式**。`es_saveload pc851 @2223`
+    未声明变量是否由该缺口导致,尚未证明因果。
+
+## 成果 RUNTIME-TRANSLATE (2026-11-23) · `translate.json` 运行时替换(WORD / 外置剧本 / GOSUB)
+
+- **目标**:只替换 `translate.json` 内条目,文件外文本原样;不换全局 codec、
+  不改游戏数据。证据锚点:
+  - `op_word`(v555 `0x45854d..0x458557`、0.495 `0x458d44` 同型)已有
+    `st.script_id + cmd.pc`;
+  - v555 `TEXT[FILE]`(`0x452a0c`)在写 LET 前有完整 `(file,line)` 身份;
+  - `GOSUB` 参数在 `frame.args` 写入前求值(`control.rs` / `other/gosub.rs`);
+  - 隧道分配算法以 `yu-format::text::idx_to_code_point`
+    (`YU-RIS-TOOLS/internal/ybn/tunnel.go`)为准:CP932 前导 + `0x01..0x3F`
+    低位尾字节,避开 09/0A/0D/20/2C;脚本只按前导字节步进,渲染器先查
+    隧道表,因此这不是“标准 CP932 双字节”,但确实是官方可用载体。
+- **实现**:
+  - `yu-format::text`: `TunnelTable::from_pairs/pairs/encode_char`,
+    `Codec::encode_char`;`from_pairs` 同时接受官方低位尾字节与标准 CP932 对。
+  - `yu-format::scenario`(新):codec-aware 行扫描/重写。宏只替换引号内
+    span;裸文本/命令后行内文本替换正文;按 codec 前导表跳过尾字节
+    (GBK/Big5 `0x5C`、隧道尾 `0x22/0x5C` 不会被当语法);块注释跨行;
+    行内文本译文若引入 `//`/`/*`/行首 `#`/`\` 则拒绝并保留原行。
+  - `yu-rt::translation`(新):`TranslationTable`(`words` / `scenarios` /
+    `calls`)、`ScenarioKey` 路径归一、三类命中统计。
+  - `yu-rt` 三个入口:`op_word` 按 `(sid,pc)`;`other_op_text_file` 在
+    `text_file_lines` 之后、写 LET 之前逐行重写;`op_gosub` 与
+    `other_op_gosub` 按 `(sid,pc,arg)` 替换字符串参数。
+  - `yu-engine::translation`(新):读 JSON、按目标显示 codec 编码;
+    CP932 不可表示字符分配新隧道码,保留游戏自带 `sjis_ext.bin`,扫描
+    脚本体窗口/`ysv` 字符串初值/外置剧本已出现的双字节对后追加;
+    GBK/Big5 不可编码字符装载期显式报错。多语条目按 codec 匹配排序,
+    同坐标时当前 codec 的条目后写覆盖。
+  - 装配:`EngineOptions.translate`、`--translate`(run/serve/desktop/case)、
+    Android `run-config.json`/intent `translate`、`nativeStatus` 统计;
+    翻译模式自动 `tuning.font_fallback=true`;启动日志打印
+    `translate: words=… scenario_lines=… characters=… choices=… tunnel=+… bytes=…`。
+  - 导出 schema 增量:`characters` 增加 `script_id/pc`;新增 `choices`
+    (`ES.SEL.SET`/`ES.CSEL.SET` 的字符串参数,`arg` = 标签后求值序号);
+    `counts.choices`。
+- **验证**:
+  - `cargo test -p yu-format --lib` → 67 passed;
+  - `cargo test -p yu-rt --lib` → 158 passed;
+  - `cargo test -p yu-rt --test translation_scenario` → 2 passed
+    (宏/裸文本写入 LET 前后字节、无翻译保持原文);
+  - `cargo test -p yu-rt --test translation_calls` → 1 passed
+    (`GOSUB("SUB", PSTR1="HELLO")` 被调方读到 `"WORLD"`);
+  - `YURIS_SAMPLE_ERIS_ROOT=<project-eris> YURIS_TRANSLATE_JSON=<zh> \
+    cargo test -p yu-engine --test translation` → 2 passed;
+    真实 ERIS `RP_101`:`matched="回想场景 1 开始" hits=1 tunnel=+181`;
+  - `YURIS_SAMPLE_V555_ROOT=<v555-2> cargo test -p yu-engine --test export`
+    → 3 passed(characters=4/55、choices=51/0、scenario 464/18615);
+  - v555-2 实跑(`PROBE_PATCH=big5`,Big5 繁体译文):
+    `translate: word 0/0 scen 5/306 units=5 calls 6/21 rewrite_errors=0`
+    ——`TEXT[FILE]` 的 5 条译文行在 LET 前命中,角色 `GOSUB` 命中 6 次;
+    miss 只统计有译文的文件(`scenario_files` 过滤),不把 70k 行无关剧本
+    计入噪声;
+  - `cargo check --workspace --all-targets --no-default-features` 通过
+    (仅 `probe_mpg` 既有 unused_mut 警告);
+  - `cargo check -p yu-host-android --target aarch64-linux-android` 通过
+    (NDK 28.2.13676358)。
+- **已知限制**:
+  - 仅替换 `translate.json` 内条目;UI 字面量、动态 `_` 文本、`DIALOG`
+    不在文件内,保持原文;0.500 外置 `TEXT[FILE]` 语义未启用。
+  - CP932 隧道容量约 3400 个唯一非 CP932 字符;不足装载期报错。
+  - 行内文本不能含注释/场景标记/命令前缀(运行时拒绝并保留原行)。
+  - v555 预烘焙字形页(`fnt_s20_nNN`)覆盖的字形不随隧道扩展;这类构建
+    的译文渲染仍受原字库限制(字体回退只对文本绘制路径生效)。
+  - 译文进入 `$_TEXT`/存档;旧存档与新隧道码混用需单独验证。
+  - 多语 `translate.json` 只有一套目标 codec;运行时语言切换若不经全局
+    codec 切换,不能同时正确显示 cn/tw 两套译文。
+
+## 成果 RUNTIME-TRANSLATE-UI (2026-11-23) · 按钮/选项/UI 字面量纳入运行时翻译
+
+- **问题**:上一轮 `translate.json` 只有 `characters` + `choices` + `text`;ERIS 的
+  标题/菜单按钮走 `GOSUB("es.BT.NAME.SET", "■スタート")` 这类脚本字符串常量,
+  不在 `WORD`、也不在 `choices`,所以启动后按钮仍是日文;demo 文件里的 51 条
+  `choices` 译文也全是空。
+- **实现**:
+  - 新增 `yu-format::literal`:按 YSTB `0x4D` 记录解析引号段,codec-aware 步进;
+    重写命中的段并更新每条记录 u16 长度。导出与运行时共用
+    `literal::segments`,不再把 `M` 头长度字节/非字符串记录里的引号误当段。
+  - `fill_cmd` 在命令缓存首次构建时按 `(script_id, pc, window, segment)` 重写
+    文本常量;`set_translation` 清 `cmd_cache`。之后 `GOSUB`/`DIALOG`/`MENU`/
+    `TEXT` 等所有求值路径都看到译文。
+  - 导出 `translate.json` 增加 `literals` 数组(带 `context`:
+    `es.BT.NAME.SET`/`DIALOG`/`MENU`/`LET`/`CG`/...),`counts.literals`;
+    `choices` 改为记录完整求值序号(ERIS 从 51 条增到 62 条)。
+  - 统计增加 `literal_hits/misses`;CLI/Android 状态输出。
+  - skill/schema/style-guide/validator 增加:
+    - `literals` 字段与 `context` 使用规则(只翻显示类,内部 ID 留空);
+    - 固定字格 UI 宽度规则:原文全角时译文也用全角拉丁/数字/空格;
+    - validator 对显示类 UI 的半角混排 warning。
+- **验证**:
+  - `cargo test -p yu-format --lib` 72 passed(含 literal 段解析/重写/转义测试);
+  - `cargo test -p yu-rt --lib` 158 passed;
+  - `cargo test -p yu-rt --test translation_calls` 通过:
+    `GOSUB("SUB", PSTR1="HELLO")` 的 **window 1 / segment 0** 译文替换为
+    `"WORLD"`,被调方 `$_PSTR(1)` 读到 `"WORLD"`;
+  - ERIS 实跑(demo UI 文件):装载 `choices=62 literals=282`;启动前 3 帧
+    `literal 15/0`;
+  - demo `translate.json` validator:`errors=0 warnings=0`(全角修正后);
+  - `E-mote` 居中问题根因:原标签 `Ｅ－ｍｏｔｅ機能紹介` 全角,半角
+    `E-mote 功能介绍` 实际宽度小于固定字格估算 → 左偏;改回全角后居中;
+    validator 对显示类 UI 的半角混排给 warning。
+- **仍未覆盖**:
+  - 预渲染图片按钮(底部 `セーブ/ロード/クイックセーブ/...`)没有脚本文本,
+    文本 hook 改不了;需 UI 素材替换或改按钮绘制。
+  - `literals` 中内部 ID 的自动分类仍是基于 `context` 的人工规则,不是语义
+    oracle;skill/validator 已约束,运行时只按显式译文替换。
+
+## 成果 SAVE-MEM-PACK-DNO1024 (2026-11-23) · DNO=1024 勘误为 SAVE[MEM=99999] 500 槽内存包并接通文件写侧
+
+- **勘误**:此前把玩家存档 DNO=1024 的重复 `raw_len|comp_len|zlib` 读成
+  “历史环/嵌套容器”。实际是 `SAVE[MEM=99999]` 的 500 槽内存包:
+  - 块体 = 12 字节块头 `0/1/0u16 + packed_total + unpacked_total`
+    + 500 条 `u32 raw_len | u32 comp_len | zlib(level1)`;
+  - 空槽写 `0/0` 但仍占 8 字节,全空包 = 4000 字节;
+  - 12 字节头就是外层 YSSD 块头,块载荷从槽 0 开始,没有第二份头。
+- **证据**:
+  - 官方 555 `0x44d7a8` 写包(调用点 `0x44ba9c`:MEM==99999 →
+    `0x44c296`)与 `0x445374` 读包(调用点 `0x444aa3`:DNO==0x400);
+  - `<v555-kuro>/save00001.sd` 块头 `clen=47044/ulen=522453`,9 个非空槽;
+  - `<v500-relirium>`/`<v555-pieces>` 全空包 `clen=ulen=4000` 全零;
+  - `<v481-natsu>` 官方 2021 存档 100 个非空槽(不是 100 段上限)。
+  - 对 `save00001`(9 槽)、`<v500-relirium>` 全空包、`<v481-natsu>`
+    100 槽包按 500 条槽表重打包,载荷与官方文件逐字节一致。
+  - Rust 读侧 `load_mem_pack` → `pack_mem` 重打包:`save00001`
+    (9 槽)与 `<v481-natsu>/save00151`(100 槽)的载荷均与官方
+    DNO=1024 **逐字节一致**(`official_player_save_pack_loads`,
+    `YURIS_OFFICIAL_SAVE=... cargo test -p yu-save -- --ignored`)。
+- **实现**:
+  - 移除 `cc64931` 引入的悬空 `SaveHistoryMode`/`set_history_enabled` 引用
+    (该类型从未存在);改由 `SaveImageMode` / `save_mem_pack` 语义位门控;
+  - `SaveState::pack_mem` 生成完整块体并置 `mem_pack_pending`;
+  - 下一次 `SaveState::flush` 原样 `set_block(1024, body)`,写盘成功后
+    消费标记;系统存档不会误带;
+  - `SaveState::load_mem_pack` 修正为从载荷偏移 0 读 500 槽,并校验
+    块头 `0/1/0`、`clen/ulen`、空槽 `0/0`。
+- **验证**:
+  - `cargo test -p yu-save --lib` → 缺 `YURIS_SAMPLE_*` 时 35 passed / 2 条
+    显式缺环境报错;环境齐备(含 `YURIS_SAMPLE_ERIS_ROOT`)时
+    37 passed / 3 ignored(2026-11-24 复跑)
+    (`mem_99999_pack_is_written_to_next_file_save_only`、
+    `empty_mem_pack_is_4000_zero_bytes`、
+    `load_mem_pack_reads_official_500_slot_layout`);
+  - `cargo test -p yu-rt --lib` → 158 passed;
+  - `cargo test -p yu-rt --test fixture` → 156 passed / 7 ignored
+    (2026-11-24 复跑);
+  - `cargo test -p yu-engine --lib` → 81 passed;
+  - `cargo check --workspace --all-targets` → ok(2026-11-23 复跑;
+    改动 crate 无告警,余下为既有 example 告警)。
+- **文档**:DIV-RT-056 改为 fixed(no-manual)并勘误;DIV-RT-075 §5 更新;
+  census §4.7/§5、`v555-vs-495-command-diff`、`game-settings-ledger` 同步。
+- **残余**:
+  - 包槽 Snappy 分支(`DAT_00872164 != 0`)未实现;当前 555/481 样本
+    全部为 zlib level 1;
+  - “`MEM=99999` 后下一次 `SAVE[FILE]` 消费”采用待写标记建模,系统存档
+    实测均不带 DNO=1024。
+
+## 挂账 ENV-SAVE-LOW-IL (2026-11-23) · `<game-b>` 存档读写的 `os error 5` 是环境完整性标签
+
+- **现象**:`<game-b>` 运行时报
+  `sv.file.write @ sv@frame76 pc0: FILEACT[DELETE] 失败: … os error 5`;
+  存档时同样报 `SAVE[FILE=save00011.sd] 写入失败: 拒绝访问 (os error 5)`。
+- **判定:不是内核/写盘缺陷**:
+  - 同一 `yu-cli.exe`、同一帧,`--save-root` 指向副本目录 → DELETE/SAVE 全部成功;
+  - 目标文件无只读、无句柄占用;ACL 的 DELETE 权限检查通过;
+  - PowerShell(Medium)可直接删除同一文件,引擎进程被拒 → 进程完整性差异。
+- **根因**:`<games>` 根目录(及其下迁移过来的游戏树)带
+  `Low Mandatory Level` 标签(Codex Windows 沙箱对旧工作区树打的标记,
+  移动/复制时随安全描述符带入);Low 标签的 exe 启动后进程就是 Low,
+  只能写/删 Low 对象。`<game-b>` 的 `save/` 目录早于该标签(Medium/无标签),
+  因此只有它触发;其它游戏存档目录仍在标签树内(同为 Low),复测正常。
+- **处置(环境,不改代码)**:管理员 PowerShell
+  `icacls "<games>" /setintegritylevel "(OI)(CI)Medium" /T /C`;
+  只跑单个游戏可先改该游戏 exe 的标签。必须先改根目录,否则新拷入的
+  exe 仍会继承 Low(详见 `AGENTS.md` §2「完整性标签坑」)。
+
+## 成果 PERF-SAVE-LET (2026-11-23) · 存档旧块零拷贝 + `_INT`/`_PINT` 未取证边界收口
+
+- **性能**:
+  - `SaveState::flush → build_container` 的保留旧块改为**按值移动**,
+    去掉逐块 `body.clone()` 与 `mem_pack_block.clone()`;
+  - `_INT` 读/写与 `read_int` 不再 `dims.clone()`,只借维度判标量
+    (脚本循环里的 `_INT` 少一次分配)。
+- **按“无证据不猜”收口**:
+  - `_INT` 去掉未取证的 `槽号 >= 1000` 预检(官方 `0x1a6c6` 片段只证据
+    目标类型检查),只保留 u16 变量 id 宽度;未声明走既有 `VAR_UNDECLARED`;
+  - `_PINT` 缺参数号不再默认 1,显式 recoverable(DIV-RT-074 §2.4);
+  - 新增回归:
+    - `fixture::other::script_statics_declare_unreachable_int_at_load`
+      (复刻 `<v555-kuro>` 不可达 `INT @2223` 的装载期声明);
+    - `state::official_save_flush_preserves_all_blocks`(env-gated:
+      官方存档 flush 后旧块逐字节保留);
+    - `state::official_v555_thumbnail_recompresses_byte_exact`(env-gated:
+      v555 DNO=3 zlib level9 压缩流逐字节一致)。
+- **验证**(本机需 `CL/CFLAGS/CXXFLAGS=-utf-8`,见 `AGENTS.md` §2):
+  - `cargo check --workspace --all-targets` → ok;
+  - `cargo test -p yu-save --lib` → 37 passed / 3 ignored;设
+    `YURIS_OFFICIAL_SAVE=<v555-kuro>/save00001.sd` 后 3 条 ignored
+    **全部通过**(flush 保留旧块 / DNO=3 level9 逐字节 / 500 槽重打包);
+  - `official_save_flush_preserves_all_blocks` 另在 0.495 SDK
+    `save00001.sd` 与 `<v481-natsu>` `save00151.sd` 两份官方存档上通过
+    (0x1E0 / 0x1E1 的旧块保留语义一致);
+  - `cargo test -p yu-rt --lib` → 158 passed;
+  - `cargo test -p yu-rt --test fixture` → 156 passed / 7 ignored。
+- **残余**:`mem_pack_pending` 的消费时机仍是建模(DIV-RT-075 §5);
+  `apply_script_statics` 已有不可达声明的定向回归,但未跑全 22 样本
+  诊断对拍。
+
+## 成果 PUSH-PREP-FIX (2026-11-24) · 推送前审查收口
+
+- **泄漏收口**:
+  - `docs/formats/v555-commercial.md` 的逐游戏 CRC32 密钥改为
+    `<crc-481>`/`<crc-555-*>` 占位符(真值只留本地映射表);
+  - DIV-RT-056 的样本存档路径、`profile.rs`/DIV-062 的样本名改为
+    `<v555-pieces>`/`<v49x-x>` 占位符;探针文件名/硬编码存档路径去掉样本名;
+  - **未推送历史里的两处泄漏仍需主人授权改写**(`7b0ce90` 的 CRC 密钥表、
+    `cc64931` 的样本真名),追加提交不能清除历史 blob。
+- **契约/正确性**:
+  - `LOAD[FILE DNO=1024]` 改为 `SemanticProfile::save_mem_pack`(v555)
+    门控;0.495 的 1024 仍是普通块;v555 普通 `SAVE[DNO=1024]` 预约被
+    显式拒绝,内存包不再静默覆盖;
+  - `SaveState` 预约 DNO 下界改 0..=1024(MEM 0 基),修复
+    `SAVE[MEM=n DNO=0]` 被宿主误判致命;
+  - `existing_blocks` 读/解析失败不再吞错:NotFound 才允许空表,其余
+    拒绝覆盖,避免静默丢旧块;
+  - `_INT/_PINT/_DROPFILE_NUM` 统一 `Value::to_int_lossy`(浮点截断,
+    不再静默写 0);`_DROPFILE_NUM` 改 i32 保负数;
+  - `translate.json` 先按坐标去重再编码,被覆盖条目不再打挂装载;
+  - `Lifecycle::Finished` 的 `live_tasks()==0` 仅 v555 生效;
+  - movie-ffmpeg:`checked_mul` + 8192 上限、只搜 PATH 绝对目录(或
+    `YURIS_FFMPEG`/`YURIS_FFPROBE`)、ffprobe 10s 超时、`create_new`
+    临时文件、只写系统临时目录;
+  - `PRODUCT[COM=22]` 只认有证据的 PINT2/PINT3,删除形状启发式;
+  - 裸 `yscm.version == 555` 收口到 `SemanticProfile::is_v555()`;
+  - `apply_script_statics` 只补缺失槽,不重置已存在变量。
+- **探针/守卫**:
+  - 删除生产路径全部 `eprintln!` 临时探针(含 `YU_CSEL_SKIP` 状态注入、
+    样本脚本号/pc/槽号硬编码);守卫测试改为排除文件尾 `#[cfg(test)]`
+    模块,`silent_fallback_audit` 白名单按拆分后的文件重新锁定;
+  - `.gitignore` 补 `crates/*/target/` 与 `msic/`。
+- **文档**:README/README.en 的 v555 状态与文档位置、`v555-gap` 的
+  `MEM=99999`、DIV-RT-075 §2.2/§3、DIV-056 占位符、DIV-066 过渡态说明、
+  `v555-isolation-audit` 的历史快照标注同步。
+- **验证**(`CL/CFLAGS/CXXFLAGS=-utf-8`):
+  - `cargo check --workspace --all-targets` → ok;
+  - `cargo test -p yu-cli --test logging_guards` → 3 passed(守卫全绿);
+  - `cargo test -p yu-cli --lib` → 11 passed(含 3 条 export 参数回归);
+  - `cargo test -p yu-save --lib` → 39 passed / 3 ignored;
+  - `cargo test -p yu-rt --lib` → 158 passed;
+  - `cargo test -p yu-rt --test fixture` → 157 passed / 7 ignored。
+
+## 挂账 PRODUCT-COM22-TOKEN-HEURISTIC (2026-11-24) · token 输出数组兜底待取证
+
+- **背景**:审查时按“无证据不猜”把 `PRODUCT[COM=22]` 的 PINT 兜底删成只认
+  PINT2/PINT3;`<v555-2>` 的 PINT2/PINT3 未回填,导致标签表为空、主任务
+  提前 END、桌面窗口闪退(实机复现)。
+- **处置**:恢复 PINT / `PINT±4/5` / 唯一相邻 `STR[1024]+INT[1024]` 兜底;
+  代码注释与 `DIV-RT-076` 标注“挂账待取证”,**取证前不删**。
+- **待取证**:v555 `PRODUCT COM=22` 处理体的参数/槽号语义;22 个 v555
+  样本的 PINT/PINT2/PINT3 与 ysv 槽号对拍。
+- **验证**:`<v555-2>` desktop debug 连续 45s 不自行退出(exit 124/143),
+  日志无 `PRODUCT` UNIMP;其余 workspace 测试同 PUSH-PREP-FIX 条目。
+
+## 挂账 PUSH-PREP-RESIDUALS (2026-11-24) · sysvar 强转与 v555 DNO=1024 占用待取证
+
+> **2026-11-24 更新**:本挂账的取证与实现对账见下一节
+> 「成果 V555-EVIDENCE-DNO1024-LET」;下文保留当时原文。
+
+- **DIV-RT-077**:`_INT`/`_PINT`/`_DROPFILE_NUM` 的 RHS 浮点/字符串转换。
+  当前用 `to_int_lossy()` 与普通 LET 的 `coerce_to(Int)` 统一(浮点截断、
+  字符串解析);官方这三类写入口的实际转换规则、`DAT_008724ac` 的宽度/符号
+  均未取证。待取证:处理体 `0x443988` int 分支 + 构造脚本对拍。
+- **DIV-RT-078**:v555 普通 `SAVE[DNO=1024 SET=…]` 的官方行为未取证。
+  当前选择“显式 recoverable 拒绝”,防止与 `SAVE[MEM=99999]` 内存包静默
+  同 DNO 覆盖;0.495/0.481 的 `LOAD[DNO=1024]` 按普通块处理。待取证:
+  SAVE 处理体是否在预约阶段排除 1024、官方存档逐块解析、旧版 LOAD 分支。
+- **原则**:两处都是“内部一致性/防数据丢失”的防御性实现,不是已证实的
+  官方语义;取证后按 DIV 结论收紧或放宽,不把挂账当终态。
+
+## 成果 V555-EVIDENCE-DNO1024-LET (2026-11-24) · DNO=1024/MEM 包与 LET 强转取证,补齐静默差异诊断
+
+- **DIV-RT-078 取证闭合**(REA/Ghidra 12.1.4;0.481/0.495/v555 三构建):
+  - **门控纠错**:`MEM` 是命令表能力,不是版本号。0.481/0.494/0.500/
+    0.555 商业表的 `SAVE/LOAD` 带 `MEM`;0.479 与 0.495 SDK 表没有。
+    `SemanticProfile::from_boot` 改为按表派生 `save_mem_pack`。
+  - v555 `SAVE 0x44b874` 全函数无 `0x400` 比较;`0x44b874:153-158`
+    只有通用 `DAT_0086a13c[DNO] != 0 → FUN_0046c040 / return -1`;
+    普通 `SAVE[DNO=1024 SET=…]` 与其它 DNO 同路,1024 **不是保留号**。
+  - 0.481 `SAVE 0x44dc19` 同型重复检查;`0x44dbd8` 是 `MEM=99999` 分支。
+  - **包直接进 DNO=1024 块缓冲**:`FUN_0044d82c` 的 `DAT_0086a03c`
+    就是块指针数组(基址 `0x86903c`)的 DNO=1024 项(`0x86a03c`);
+    下一次 `SAVE[FILE]`/`SAVE[MEM=n]` 序列化块表时自然带上,`SAVEEND` 丢弃。
+    包后普通 1024 预约命中重复检查;普通 1024 先、包后时包覆盖缓冲。
+  - 0.481/0.494/0.500 的 LOAD 均有 `cmp esi,0x400; je <500 槽读取>`:
+    0.481 `0x447406`、0.494 `0x4472c0`、0.500 `0x474feb`;SAVE 重复
+    检查分别在 `0x44dc19`/`0x44cda7`/`0x47b2fe`。
+  - 0.495 `LOAD 0x44708c..0x44776c` 全段无 `0x400`/独立分支,
+    1024 按普通块(该表也没有 `MEM`)。
+- **实现对齐**:
+  - `SaveState` 删除「1024 一律拒绝」;新增
+    `set_duplicate_dno_error`(按 `save_mem_pack` 注入)、
+    `staged_dnos`(每次成功序列化清零);`pack_mem()` 立即暂存 1024,
+    包后普通 1024 报重复;包覆盖普通 1024 时留 verbose 痕迹;
+  - `SAVE[MEM=n]` 容器也带当前块表的包,序列化后清包标记;
+  - `file_io` 删除「普通 1024 一律拒绝」,无内容 DNO 仍按未知形态挂号
+    (包由 `pack_mem()` 直接暂存,不靠该分支)。
+- **DIV-RT-077 取证与对齐**(v555 `0x420cf4`):
+  - 浮点→int 为 FPU `RC=11` + `fistp qword` 向零截断;NaN/Inf/越界写
+    整数不定值 `i64::MIN`。新增 `trunc_f64_to_i64`,替换 Rust `as i64`
+    的饱和语义;
+  - `_DROPFILE_NUM` 官方写 `DAT_008724ac = uVar16`(32 位低 dword),
+    内核 i32 位型一致;
+  - 字符串→int 官方入口仍未定位(int 求值表只有 int/float 两项):
+    保持十进制解析,三个写入口新增 `rt.sysvar.write` recoverable
+    留痕(带脚本/pc),不再静默。
+- **静默差异诊断**:
+  - v555 入口脚本装载期静态声明失败此前 `let _ = …` 吞错,现经
+    `Vm::report` 挂号;取不到窗口载荷、lvalue/初始化表达式失败也挂号;
+  - `other::sysvar` 的 `_STR`/`_INT` **读侧**:未声明槽/越界/非字符串
+    系统变量/错型/标量越界/读取失败不再静默返回 0/空。读路径是
+    `&Vm`,新增 `State.read_diags` 队列,`Vm::step_command` 在命令结束
+    后统一带 script/pc 发出;
+  - LET 特殊 sysvar 的字符串 RHS、DNO 重复/覆盖均带诊断。
+- **验证**(`CL/CFLAGS/CXXFLAGS=-utf-8`,样本 env 见 AGENTS §2):
+  - `cargo check -p yu-save -p yu-rt -p yu-engine --all-targets` → ok
+    (顺带修 `probe_pieces_live` 例子的格式串少一个参数);
+  - `cargo test -p yu-save --lib` → 43 passed / 3 ignored;
+  - `cargo test -p yu-rt --lib` → 159 passed;
+  - `cargo test -p yu-rt --test fixture` → 160 passed / 7 ignored;
+  - `cargo test -p yu-cli --test logging_guards` → 3 passed;
+  - `cargo test -p yu-engine --lib` → 88 passed;
+  - env-gated 官方样本:0.481 `<v481-natsu>` `save00151.sd` 的
+    DNO=1024 包读回重打包逐字节一致(`official_player_save_pack_loads`),
+    `official_save_flush_preserves_all_blocks` 通过;
+  - 实机 60 帧: `<v555-3>` 与 `<v481-x>` 均正常结束、无 Fatal,
+    新增读侧诊断零命中(未刷屏)。
+- **新增回归**:`dno_1024_is_ordinary_and_v555_rejects_duplicate_reservation`、
+  `mem_pack_stages_dno_1024_and_rejects_later_reservation`、
+  `mem_pack_after_ordinary_1024_overwrites_pack_block`、
+  `mem_save_consumes_staged_pack`、
+  `save_end_discards_unflushed_pack`、
+  `save_file_dno_1024_is_ordinary_on_v555`、
+  `load_file_dno_1024_uses_mem_pack_on_0481`、
+  `int_read_of_undeclared_slot_reports_diag`、
+  `to_int_lossy_truncates_float_toward_zero_and_parses_strings`。
+- **残余**:本轮 555 存档/LET 语义项无未闭环。字符串→int 的官方分支证据不足,
+  内核已明确选择“十进制解析 + `rt.sysvar.write` 诊断”作为兜底
+  (DIV-RT-077),不再列为待办;包内槽 Snappy 分支无官方写点证据,按
+  `aligned-stub` 固定 zlib(DIV-RT-056 §5)。
+
+## 成果 ANDROID-LIBRARY-MIUIX (2026-11-24) · Miuix 游戏库网格、exe 图标与内核错误统一 DIALOG
+
+- **目标**:Android 壳从「单目录配置页」升级为模拟器式游戏库;错误
+  (启动失败/tick 失败/panic/Fatal 诊断/脚本错误)不再走红字错误屏或只写
+  logcat,统一进脚本 DIALOG 同一条呈现链。
+- **跨平台契约(`yu_engine::host_ui`)**:
+  - `HostDialog` 新增 `source: script | host`;宿主消息与脚本 DIALOG 共用
+    同一份快照/JSON/呈现器,但没有 VM 写回;
+  - 新增 `HostAlertQueue`:把 Fatal 诊断、执行器脚本错误、启动失败、
+    tick 失败、panic 升级成 `source=host` 的 DIALOG;
+    **Recoverable 警告不进 DIALOG**,只进 `take_hint()`(壳 Toast,不阻塞
+    游戏);`Unimplemented/Info/Verbose` 不弹(只进诊断面板);同位置诊断
+    去重,模态队列上限 32 条;
+  - 宿主 DIALOG ID 基址 `1 << 40`:必须留在 f64 精确整数范围内
+    (`2^53`),实测 `1<<62` 会被 JSON 序列化成失真值、壳确认时反查不到;
+- **Android 宿主**:
+  - `host-android` 把脚本 DIALOG 与宿主消息合并成一份
+    `nativePendingDialogs()` 快照;`answer_dialog` 按 `source` 分流,
+    宿主消息幂等关闭;
+  - tick 内 `take_diags()` 唯一消费,`status` 用累计数,不再二次 drain;
+  - `start_engine`/`tick_realtime` 加 `catch_unwind` 边界:panic 记录
+    消息/位置/16 行 backtrace,冻结会话并推一条 `source=host` 的 Fatal
+    DIALOG;会话失败时丢弃无法再回答的脚本 DIALOG;
+  - 新增 JNI `nativeGameIcon(root)`:`identity::load_icon` 的
+    `RT_GROUP_ICON`/`RT_ICON` 解析结果按 `[w,h,ARGB…]` 返回;
+- **Android 壳**:
+  - 新增 `LibraryActivity.kt`(Compose + Miuix 0.9.2):跟随系统深浅色、
+    自适应大卡片网格(图标 + 标题 + 入口类型/包数)、**点按直启/长按配置**、
+    刷新/设置入口、权限引导、空态;
+  - `SetupActivity.buildGameIntent` 从已保存的全局配置直接构造
+    `MainActivity` Intent(不经过配置页);配置页写侧的键与它一一对应;
+  - 新增 `GameLibrary.java`:常见根目录 + 上次游戏目录,廉价过滤后交
+    `nativeProbeGameRoot` 判定;图标按「根路径 + exe 最大 mtime」缓存成
+    PNG(app 私有 `files/gameicons`);
+  - `SetupActivity` 接受游戏库卡片带来的 `EXTRA_GAME_DIR`;
+    `DialogPresenter` 改深色 DeviceDefault,新增「全部确认」回调与
+    `sawPending` 防提前 finish;
+  - `MainActivity`:启动失败/tick 失败/panic 都在**游戏界面**弹 DIALOG,
+    确认后才回配置页;仅无宿主消息时退回旧错误屏;
+  - Recoverable 警告走 `nativeTakeHint()` + Toast(有对话框时让位,
+    3 秒最多一次),不进 DIALOG;
+  - 构建:Gradle 接 Kotlin 2.3.20 + Compose 插件 + Miuix;
+    `compileSdk=37`(Miuix AAR 元数据要求),`targetSdk=36` 不变;
+    `android.suppressUnsupportedCompileSdk=37`;AppCompat 1.6.1 的
+    fragment 默认版本未缓存,抬到 1.8.6。
+- **iOS**:`yu_ios_pending_dialogs` 直接复用同一份快照,`source=host`
+  错误零改动可见(UIAlertController)。
+- **验证**:
+  - `cargo test -p yu-engine --lib host_ui` → 11 passed(含
+    `recoverable_diags_become_non_modal_hints`);
+  - `cargo test -p yu-host-android` → 27 passed + `session` 2 passed;
+  - `cargo check -p yu-host-android` / `-p yu-host-desktop` → ok;
+  - `gradle :app:compileDebugKotlin :app:compileDebugJavaWithJavac` → ok;
+  - 模拟器(x86_64,`-gpu swiftshader_indirect`):库页网格显示
+    `Download/yugame` 与 exe 图标(深浅色各一张);点卡片直启
+    `MainActivity`,长按卡片进 `SetupActivity`;启动失败在游戏界面弹
+    `启动失败`(日志 `DIALOG#1099511627776 caption=启动失败`),点 OK
+    关闭、无重复弹窗;Recoverable 警告只进 Toast(单元测试覆盖)。
+- **残余/后续**:
+  - 库页标题目前取目录名;`yscfg` 真名可后续用轻量解析补;
+  - 扫描根目前是常见目录 + 上次游戏目录,尚无独立「添加扫描根」入口;
+  - 宿主错误框期间引擎仍在 tick(脚本 DIALOG 的任务本身挂起);如需
+    严格对齐官方 MessageBox 的暂停语义,再加 suspend/resume;
+  - 桌面/CLI 尚未消费宿主消息(桌面有诊断面板/panic 横幅,CLI 只打印
+    诊断);`wasm/serve` 同契约后续接。
+
+## 成果 README-DEMO-V555 (2026-11-24) · README 演示区补 0.55x/0.47x/0.46x 示例图并改三列换行
+
+- 新增 4 张实机图(`docs/assets/case/`):
+  - `3_d.png`:0.555 对话(2880×1663 原图 Lanczos 缩至 1728×998);
+  - `4_d.png`:0.555 官方中文对话(1920×1123 → 1728×1011);
+  - `5_t.png`:0.474 标题画面(1920×1123 → 1728×1011);
+  - `6_d.png`:0.466 对话(1200×943 原尺寸)。
+- `README.md` / `README.en.md` 演示表由 4 列改回 **3 列 + 换行**,
+  分三行:0.481 标题 / 0.481 对话 / 0.494 对话;0.555 对话 /
+  0.555 官方中文 / 0.474 标题;0.466 对话。
+- **启动/取证命令**(release,`yu-cli 0.4.2`;均 `--mode desktop --no-sound`):
+  - `yu-cli run "<game-aorio>"` → `identity: yuris=0.474`;
+  - `yu-cli run "<side-repo>/workbench/project-0466"` → `yuris=0.466`
+    (0.46x SDK 工程,123 个 ysbin;按主人要求 45x/46x 合一张图);
+  - `yu-cli run "<v555-2>" --patch big5` → `yuris=0.555`,简中正文
+    (`cgsys_cn/` 前缀 + `sc_cn_scenario`)正常显示。
+- **45x 实测**:`workbench/project-0459`(69 个 ysbin)被 A5 拒绝启动:
+  `Fatal[table.missing] ysl: 必需表不存在 ysbin/ysl.ybn`;0.459 编译器产物
+  无 `ysl.ybn`,故 45x 不单独出图,由 0.466 代表该两代。
+- **验证**:`python -I -c "from PIL import Image; ..."` 读出
+  `3_d 1728×998`、`4_d 1728×1011`、`5_t 1728×1011`、`6_d 1200×943`;
+  两份 README 演示表列数一致(3 列,3 个图片行 + 2 个标题行)。
+
+## 成果 ANDROID-REJECT-TRANSLATE (2026-11-24) · 不支持游戏直接拒绝、翻译导入/导出、启动图标重生成
+
+- **游戏库只收支持版本**:`importGame` 先 `nativeProbeGameRoot`,不是 YU-RIS
+  (`ok=false`)或版本不在支持范围(`supported=false`)一律拒绝——不写
+  `library_roots`,只弹胶囊说明原因;已有旧条目点卡片也只提示、不再进详情页。
+- **详情页选目录同门槛**:`onGameDirPicked` / `applyManualGameDir` 改走
+  `applyGameDirIfSupported`:探测通过才写 `state.gameDir`;否则保持原目录,
+  胶囊 + 状态行写明「不是 YU-RIS」或「YU-RIS x.xxx 不支持,已拒绝导入」。
+- **翻译导入/导出**(内核能力已有,本次补壳):
+  - 详情页「影片与文本」新增 `翻译文件` / `清除翻译文件` / `导出翻译文件`;
+  - 导入走 SAF 选 `translate.json`,后台校验 `schema == yuris-translate-1`,
+    绑定到导入时的游戏根(`translate_game`);换游戏不串用,缺省不加载;
+  - 导出选目标目录后调 `NativeHost.nativeExportText(root, out, "translate-json",
+    "auto", "")`,后台线程执行,结果 Toast + 状态行;
+  - `persistSettings` / `buildGameIntent` / `launchGame` 补齐
+    `translate_path`/`translate_game` 与 `MainActivity.EXTRA_TRANSLATE`。
+- **启动图标**:按主人最终版源图(994×956)重新生成 5 档
+  `mipmap-*/ic_launcher{,_round,_foreground}.png` + adaptive XML
+  (底色 `#8A264C`);删除全部旧生成物;APK 内只剩新 icon 条目。
+- **验证**:
+  - `cargo test -p yu-host-android --lib`(TEMP/TMP 指可写目录)→ 27 passed;
+  - `tools/android/build.sh arm64-v8a`(debug, versionCode 22)→ BUILD SUCCESSFUL(39M);
+  - 真机 `c1d09694` 覆盖安装 debug 包 `org.yuris.kernel.newui` → Success;
+    `dumpsys package` versionCode=22;
+  - 真机导入 KiriKiri 目录 `krkr/壁越しの嬌声`(只有 `data.xp3`):logcat
+    `yu-library: import root=.../壁越しの嬌声 not-yuris`,胶囊显示
+    「不是 YU-RIS 游戏:未找到 data.ypf 或 ysbin 目录」,目录未入列表;
+  - `aapt2 dump badging` → `application-label:'YU-RIS Kernel (dev)'`,
+    APK 仅含新 `res/mipmap-*/ic_launcher*`。
+- **残余**:翻译导入/导出只做了编译与界面接线,尚未在真机完成一次
+  「导出 → 选回」闭环(MIUI 屏蔽 adb 注入点击);翻译槽为单槽,
+  同一时间只保留一份 `translate.json`(按游戏根绑定,不会串用)。
+
+## 成果 README-ICON (2026-11-24) · README 标题图标方案撤回
+
+- 曾按主人要求把图标放到 README 标题旁(22% 圆角 PNG,`<sub>` 基线对齐);
+  实现后主人决定不要:两份 README 标题恢复纯文本 `<h1>yuris-kernel</h1>`,
+  `docs/assets/icon.png` 删除;**Android 启动图标不受影响**。
+- **验证**:`grep -rn "docs/assets/icon.png" README.md README.en.md` 无命中;
+  `docs/assets/` 下已无该文件。
+
+## 成果 V500-FAMILY (2026-11-24) · 0.500 归入 555 商业族并按版本/表能力覆盖
+
+- **判定**:`<v500-relirium>` 是真 0.500(`ProductVersion 0,500,0,0`);
+  `ysc.ybn` 121 槽、与 v555 仅版本字段与 `GRADATION` kind 不同。
+  反编译对拍 `TEXT`(837B)/`CGINFO`(3552B)/`VARINFO`(2775B)/
+  `RETURNCODE`(78B)/`GOSUB`/`RETURN`/`LET`/`VARACT`/`SAVE`/`LOAD`
+  与 v555 同构;`MOVIE2*`/`REGINFO` 在 0.500 是 29B 空桩。
+- **语义层**:新增 `SemanticProfile::is_v555_family()`(0.500/0.555);
+  500 走 `FileArray`/`Inert`/`EndOnly`/`FirstChar`/`SlotId` 等 555 形态;
+  `save_image` 仍精确 555(0.500 官方存档无 DNO=3 缩略图块)。
+- **运行面**:引擎对 555 族安装独立运行面;`CGINFO[LINT/LINT2]` 回读
+  对 555 族开启;分发表 0.500 的 `MOVIE2*`/`REGINFO` 覆盖为 `NoopEval`;
+  `PRODUCT[COM=1/2/3]` 按 `0x488b20` 落地。
+- **格式层**:`yu-format::ydg` 解析 YDG 容器 + QOI 解码;YDG 的“帧”是
+  按行瓦片(1920×1080 背景 = 4×1920×270),渲染侧拼回整图;
+  `ImageFormat::Ydg` + `from_code_v500`(0.500 码表 1=bmp/2=png/5=ydg/
+  6=webp);`GfxState`/`TextureStore` 探测序按 `yscm.version == 500` 选表。
+- **诊断工具**:`probe_engine_dialogs`(引擎级 tick + 自动回答 DIALOG +
+  末帧 PNG/JSON/render_report)、`ydg_decode`(YDG/QOI 独立解码);
+  `dump_runtime_vars` 增加 `--codec/--answer-dialogs` 与
+  `Vm::task_positions()` 任务快照;`tools/v555/ghidra/ListXrefs.java`。
+- **改前/改后**(headless,`--frames 2`):
+  - 改前:`FATAL rt.expr.malformed @ es_scenario_load.yst pc4`、
+    `PRODUCT` 无处理器、`CGINFO[LINT2]` 2822 条 unsupported、
+    `textures: decoded=0`;
+  - 改后:无 Fatal;`TEXT[FILE] scenario\00_tr.txt 163 行`;
+    `textures: decoded=204`;按钮状态层带 `LINT2=18/999`。
+- **验证命令**:
+  - `cargo test -p yu-format --lib ydg::` → 4 passed;
+  - `cargo test -p yu-gfx --lib v500_probe_order` → 1 passed;
+  - `cargo run -p yu-format --example ydg_decode -- <back.ydg>` →
+    4×1920×270 → 1080 行,字节和 1555677937(与 PIL 拼图一致);
+  - `probe_engine_dialogs "<v500-relirium>" 900 --answer 2` →
+    启动期更新检查 DIALOG 被回答;第 900 帧截图 `title900b.png`
+    (8,296,178 B)为正确的 1920×1080 标题背景(4×1920×270 拼图)并显示
+    「前回のつづきから」,不再是清屏黑;主任务进入 `es_eris` 按钮事件循环。
+- **残余**:`SYSTEM[SX/SY]` 的 VM 侧改屏已落地(`Vm::set_screen` +
+  `apply_system_screen`,`rt.system.trace`),宿主后缓冲重建未接线;
+  YSWEBM `PRODUCT[COM=24001/24002/24009]`、`COM=56/57`、`$4780[-1]`
+  负下标;`<patch-group>` 外挂层未实现。详见 `DIV-RT-079`、`DIV-GFX-093`。
+
+## 成果 ANDROID-HELP-FONT-GPU (2026-11-24) · 详情页问号说明页、字体必选、GPU 选择交互
+
+- 详情页顶栏:标题「游戏详情」在左、问号在右,同一行垂直居中(`YuTopBar` +
+  新 `ic_help` 矢量图)。
+- 问号进入独立 `HelpActivity`(系统默认进入/返回动画,与「游戏库 → 详情」一致),
+  页面为可滚动参数说明:字体(必选/等宽推荐)、渲染、文本编码、存档、
+  影片与翻译、操作方式、高级设置、排错顺序;正文用 `**…**` 极简富文本
+  (半粗体),不引入 Markdown 依赖。
+- 字体改为必选:字体弹窗移除「系统默认」;未选/未导入时开始按钮显示
+  「先选择字体」并禁用;`launchGame` 对非 Tyranor 会话做兜底拦截。
+- 渲染后端改为正常下拉:行显示 GPU / CPU,弹窗里 CPU 置灰不可选;
+  去掉「CPU 已停用」文案与 GPU 失败自动降级 soft。
+- **验证**:`tools/android/build.sh arm64-v8a`(debug, versionCode 24)→
+  BUILD SUCCESSFUL;真机 `c1d09694` 覆盖安装 v24 成功;截图确认
+  左标题 + 右问号、字体 simsun.ttc、渲染后端 GPU;
+  `aapt2 dump xmltree` 确认 `HelpActivity` 已注册(exported=false)。
+- **残余**:`HelpActivity` 非导出,adb 无法注入启动;问号页转场与 CPU
+  置灰样式需主人真机点按确认。
+- **追加(v25)**:字体推荐改为**自己导入等宽字体**;「导入字体文件」行提到「字体」行之前,
+  文案「推荐:导入自己的字体(等宽)」,字体弹窗底部入口改为「导入自己的字体」。
+- **追加(v26)**:翻译提示并入「文本编码」:加壳/注入 DLL 的汉化读不到文本、
+  进入游戏无字时,走「导出翻译文件 → 按翻译说明译好 → 导入翻译文件」;
+  段尾加蓝色下划线超链接「翻译说明(GitHub)」,链到
+  `.agents/skills/yuris-translation/SKILL.md`。
+- **追加(v27)**:链接改为蓝色下划线文本(非按钮);「遇到问题先查这里」末尾加
+  「提交 Issue(GitHub)」超链接,指向仓库 issues/new。
+
+## 成果 V500-BUTTONS (2026-11-24) · FILEINFO[CGFILE] 0.500 扩展名表,标题菜单全量恢复
+
+- **根因**:`FILEINFO[CGFILE EXIST]` 的候选扩展名仍是内联 0.495 表
+  (`1=png … 5=psb`)。`es_buttonque.yst` 创建按钮时只用 5 次
+  `FILEINFO[EXIST=1 CGFILE=…_off/_over/_on/_onover/_na]` 探测状态图;
+  0.500 的按钮是 `.ydg`,五次全 0 → 脚本 `es._mes("ボタン画像指定が
+  正しくありません")` + `END`。只有 `LLOAD` 显式给五个名字、不走探测,
+  所以标题此前只剩它一个按钮。
+- **修复**:`cg_file_exists` 改走 `yu_format::image_ext` 的共享码表
+  (按 `yscm.version == 500` 选 0.500 表,与 `CG[FILE]`/`CGINFO`/
+  `resolve_asset_size` 同源);保留 `.webp` 通用追加。
+- **夹具**:`ProjectBuilder` 新增 `image_ext_order`(及
+  `build_yscfg_with_order`);新增
+  `fileinfo_cgfile_uses_v500_ydg_table`(0.500 码 5=`.ydg` 命中,
+  `.psb` 不再命中,缺失后缀写 0)。
+- **验证**(release,`<v500-relirium>`):
+  - `cargo test -p yu-rt --test fixture fileinfo_cgfile` → 2 passed;
+  - `probe_engine_dialogs` 900 帧:f380 显示官方「注意」警示页;
+    f760 标题 build 动画(背景/角色淡入);f920 完整标题菜单
+    (はじめから/つづきから/前回のつづきから/シーンジャンプ/TIPS/
+    エクストラ/コンフィグ/終了 + マニュアル/オフィシャルサイト);
+  - hover `はじめから`(1767,470)→ 按钮高亮;点击 → 全屏淡出,
+    进入开始流程;
+  - `missing_assets` 仅剩 `btn_skip_bt4`(快捷操作隐藏分支)、
+    `tip_voicedel`、`map_back`;后者不在标题流程。
+- **残余**:`btn_skip_bt4` 的 `type2/` 皮肤目录选择规则、`.opus` 声音
+  扩展/解码器;详见 `DIV-GFX-094`。
+
+## 成果 AUDIO-OPUS (2026-11-24) · 0.500 Ogg Opus 解码、候选扩展名与许可/README
+
+- **事实**:`<v500-relirium>` 封包 25,307 个 `.opus`、859 个 `.ogg`;
+  官方 exe 扩展名表 `0x1d95e0` 为 `.bmp .png .jpg .gif .ydg .webp .jxl
+  .qoi .avif | .wav .ogg .opus`,本作 `yscfg.sound_ext_order=[4,0,0,0]`
+  ⇒ 0.500 的 `4` 对应 Opus。
+- **实现**:
+  - 依赖 `opus-pure 0.2.5`(BSD-3-Clause,RFC 6716/7845/8251);
+  - `meta::ogg_is_opus` / `probe_opus`:OpusHead 取声道/pre-skip,尾页
+    granule − pre-skip = 总帧数,采样率恒 48 kHz;`CODEC` 仍报 1(OGG);
+  - `decode::decode_opus`:Trim(pre-skip/end-trim)+ `decode_s16`;
+  - `stream::Kind::Opus`:窗口/预取/seek 与 Vorbis 同构,`rewind` +
+    `reset_state` + 重建 Trim;`discard_before` 覆盖 Opus;
+  - 候选序按语义档:0.500/0.555 为 `.wav → .ogg → .opus`,旧版保持
+    `.ogg → .wav`(`SoundState::set_probe_opus`,引擎按
+    `is_v555_family()` 设置,不按游戏名)。
+- **验证**:
+  - `cargo test -p yu-sound` → 55 passed(含 3 个 Opus 用例);
+  - `real_v500_opus_decodes_to_pcm`:10,974,546 帧 / 48 kHz / 立体声,
+    与 granule 差 <100 ms;
+  - `gated_v500_opus_loads_header_only_then_streams`:装载只预取
+    ≤2 s、`TOTALTIME` 精确、混音 2 s 非静音;
+  - 桌面 release:BGM/按钮音效出声,`snd.file.missing` 消失。
+- **许可**:`THIRD-PARTY-NOTICES.md` 重新生成(428 个第三方 crate,
+  opus-pure BSD-3 已入表,全文在 `third_party/licenses/BSD-3-Clause.txt`)。
+- **README**:中英文新增「文件格式与封包」表(封包/表与脚本/图像/音频/
+  影片/存档)并更新 5xx 现状。
+- **台账**:`DIV-SND-006`(新)、`docs/sound-ledger.md` 0-12、
+  `DIV-GFX-094` 残余改为已支持。
+
+## 成果 PERF-V555-A (2026-11-25) · v555 热路径第一批零风险优化
+
+- **背景**:审计报告 `docs/perf-audit-2026-11-25.md`。v555 正文按钮宏每帧
+  25–43 万条 VM 命令,单 tick 50–93ms;菜单开关帧 `CGINFO`/`CGEND` 各
+  ~1400 次。本批只做**不改变任何外部语义**的项。
+- **改动**:
+  - `yu-render/wgpu`:`YU_OP_TRACE`(每 op)、`YU_PASS_TRACE`(每 pass/copy)
+    改为 `OnceLock`(`passes.rs::op_trace`、`plan.rs::pass_trace`)。
+  - `yu-gfx`:`YU_CG_FILE_TRACE` 改 `OnceLock`;`YU_GLYPH_TRACE` 诊断从
+    “注释说开关、代码无条件”改为真门控,并去掉 `push_text_draw` 前的
+    `draw.clone()`。
+  - `yu-gfx::frame()`:`screen_snapshots` 为空时不再每帧建 `emitted` 集合与
+    `by_id` HashMap。
+  - `yu-gfx::drop_ops_for`:`screen_snapshots` 的 `layer_ids` 并集按代次缓存
+    (`snapshot_layers_rev` + `RefCell<Rc<HashSet<LayerId>>>`),不再每次
+    `CGEND` 重建。
+  - `yu-rt::op_info`:`record_events=false` 时不再为 `CGINFO`/`FONTINFO`
+    构造 owned 事件参数、不再 `emit_domain`(桌面宿主本就丢弃该事件)。
+- **验证**:
+  - `cargo test -p yu-rt -p yu-gfx -p yu-backend-wgpu`(带
+    `YURIS_SAMPLE_ERIS_YSBIN`/`YURIS_SAMPLE_ERIS_ROOT`)→ 全部 `ok`,
+    0 failed(含 consistency/parity 用例)。
+  - `<v555-1>` 正文定时点击 1500 帧(release,`--frame-stats`):
+    | 指标 | 改前 | 改后 |
+    |---|---:|---:|
+    | avg fps | 56.0–54.5 | **57.4** |
+    | tick p50 | 1.435ms | **0.968ms** |
+    | tick p99 | 44.68ms | **27.30ms** |
+    | work ≥20ms 帧 | 34 | **20** |
+    | `--spike-log` 条数 | 39 | **23** |
+  - 逐命令采样:同帧 GOSUB 单价 0.441µs → **0.258µs**(hits=3780)。
+  - `<project-eris>` 600 帧回归:59.9fps,p50 16.62ms,p95 17.06ms,
+    与改前 59.9fps/16.68ms 持平。
+- **说明**:实测时工作树还含主人的 `YU_SP_TRACE` 取证块(本地已惰性化),
+  该块**不在本次提交范围**;推送代码不含该取证块及其查询开销,性能不劣于
+  表中数值。工作树里的 `yu-engine/src/engine.rs`、`yu-rt/src/expr.rs` 等
+  并行改动也未随本提交推送。
+- **残余**:最大长帧仍由按钮宏的 LET/IF 原始命令量主导(单 tick 25–43 万条),
+  及菜单帧 `CGINFO` 5.9µs ×1360、`CGEND` 3.5µs ×1401;列入第二批
+  (文本字形页 `Rc`、INFO/CGEND 路径深挖、StoreSampler 预算等)。
+- **说明**:工作树同时含主人并行改动(`yu-engine/src/engine.rs`、
+  `yu-rt/src/expr.rs`、`yu-format/src/codec/mod.rs` 等),本成果只覆盖上述
+  性能文件;未做任何 git 写操作。
+
+## 成果 PERF-V555-B (2026-11-25) · GOSUB/RETURN 去分配与转场 mask 缓存
+
+- **背景**:第一批后剩余热点。v555 按钮/逐字宏单帧 2.4 万对 GOSUB/RETURN,
+  每次调用有固定初始化/分配;过渡层 `transition_mask_transform` 每层全扫
+  `image_log`,而相邻 `mask_base` 已有帧内缓存。
+- **改动**(全部同语义):
+  - `yu-rt/src/other/gosub.rs`:GOSUB/RETURN 的任务名从
+    `current_task().to_string()` 改为借用 `&self.cur_task` 查 `BTreeMap`,
+    仅首次插入 clone;`other_op_return` 不再建整帧 `GosubFrame`(含 3×16 个
+    未使用参数槽),只建 `ret_int/flt/str + flags` 四个数组。
+    `cur_task` 提为 `pub(crate)` 以支持字段级分离借用。
+  - `yu-gfx/src/state.rs`:`ProbeCache` 新增 `mask_transform` 记忆,
+    `transition_mask_transform` 改为帧内一次(`mask_base` 同型)。
+  - `yu-rt/src/vm/handlers/media_info.rs`:`op_info` 的 `targets`/`query_args`
+    改内联 `SmallVec`(单 LET 目标 + ≤8 参数不落堆)。
+- **验证**:
+  - `cargo test -p yu-rt -p yu-gfx`(带样本环境变量)→ 全部 `ok`,0 failed。
+  - `<v555-1>` 正文定时点击 1500 帧(release)三轮:
+    57.4 / 57.3 / 57.3 fps,长帧 23 / 22 / 25 条,tick p50 0.915–1.823ms。
+    与第一批 57.4fps 持平(机器噪声内),无回归;p50 最低一档优于改前
+    (1.435ms)。
+  - 临时探针 `YU_CGEND_TRACE` 分段结果:菜单帧 `CGEND` 的 **gfx 侧**
+    仅 ~1.0µs/次(解析 0.05µs、幂等诊断 0.6µs;真删除全程 <500 次),
+    而 `--profile-commands` 报的 4–6µs 主要在 VM 参数求值/事件路径。
+    因此本批不做 `drop_ops_for` 批量化(收益低、风险高);临时探针已删除。
+- **残余**:`CGINFO`/`CGEND` 的 VM 侧单价、文本字形页整页深拷贝、
+  `image_log` 长会话扫描;`StoreSampler` 预算与声音锁毒化仍未做。
+
+## 成果 PERF-TEXT-RC (2026-11-25) · 图像字形页纹理共享
+
+- **改动**(像素零变化):
+  - `yu-render-core::TextComposer` 的 `images` 参数从
+    `BTreeMap<Vec<u8>, Texture>` 改为 `BTreeMap<Vec<u8>, Rc<Texture>>`;
+    `paint_image` 按 `Rc` 解引用读取,像素路径逐字不变。
+  - wgpu/soft 的 `text_images_for_draws` 改用
+    `TextureStore::resolve_shared`,不再每次文本变化把整张字形页
+    (v555/0.500 预制页可达 1024²=4MB)深拷贝一份。
+- **验证**:
+  - `cargo check -p yu-render-core -p yu-backend-wgpu -p yu-backend-soft`
+    → ok;
+  - `cargo test -p yu-render-core -p yu-backend-soft -p yu-backend-wgpu --lib`
+    → 70 / 16 / 31 passed, 0 failed(含 `image_glyph_paints_and_tints`、
+    缺图重试、合成缓存用例)。
+- **阻塞**:工作树同时被外部编辑改动 `yu-engine/src/engine.rs`(当前
+  `E0609: no field image_log on type &Engine`),全工作区 release
+  构建/整机复测暂不可用;本成果只覆盖上述渲染 crate。
+- **未完成(留档)**:`<v555-kuro>` 正文为**图像像素**(`text_draws`
+  为空、`rep(draws=0)` 但屏幕有字),`lower_glyph_chain` 未命中;
+  因此「填充白/描边灰、官方整体灰」与渲染耗时波动的根因**尚未修复**。
+  已确认:字形链取证 0 命中、正文不走 `TextDraw.image`;下一步需定位
+  文字层实际的 `COPY2/MEIDO/MERGE2` 命令序(或补 `lower_glyph_chain`
+  识别条件)。临时文本颜色取证代码已全部删除。
+
+## 成果 GFX-SCREEN-STAGE1 (2026-11-25) · 光照层白块收口(MODE 5/3/7 stage1 当前 alpha)
+
+- **现象**:`<v500-relirium>` 车窗外场景出现约 704..1761 × 0..608 的
+  纯白矩形;抓包 `white5/f002520`(soft)/`debugui/f003260`(wgpu)。
+- **定位**:
+  - 脚本 s304 pc286 明确 `es.SP.CG.SET "ITEM/フレア_アマツチ1"` +
+    `es.SP.BL.SET 5` ⇒ `SPL2101` 为 MODE 5(スクリーン);
+  - `SPL2101` 表面与资产 `cg/item/フレア_アマツチ2.png`(39389 字节,
+    1920×1080)**逐像素相同**:alpha=0 共 1,921,500 px(RGB 白
+    492,222 px),alpha>0 152,100 px 全白。表面未加工坏,白块来自
+    screen 归约读了透明区的白色 RGB。
+- **官方链**(0.479/0.495 反编译同构;0.500 同一函数仅地址不同):
+  - 0.495 `FUN_00414ba4` / 0.479 `FUN_0040d8f8` MODE 5:
+    stage0 `MODULATE(TEXTURE, DIFFUSE)`(DIFFUSE 四通道=层 A)、
+    stage1 `BLENDCURRENTALPHA(CURRENT, BLACKTEXBUF)`、
+    `SRCBLEND=INVDESTCOLOR/DESTBLEND=ONE/BLENDOP=ADD`;
+  - 故源 RGB = `T·A·(T.a·A)`;MODE 3/7 同族为
+    `T·A·C.a + (1−C.a)`(白纹理/白 TFACTOR,两版均显式
+    `0x3c=0xFFFFFFFF`)。
+  - `FUN_00462e40` 的 `WHITETEXBUF/BLACKTEXBUF` 确认 0.495 两张 1×1
+    纹理;0.479 的 `DAT_007de444/448` 由 blend 语义同判。
+- **改动**:
+  - `yu-render/soft/src/render.rs::stage_reduce`:
+    `Screen = T·a·layer`;`Multiply|Darken = T·layer·a + (1−a)`;
+  - `yu-render/wgpu/src/shaders/quad.wgsl`:
+    `SRC_MODE=3` 补 `layer8/255`,`SRC_MODE=2` 补 `src8/255`;
+  - 注释改为官方 stage0/stage1 链 + 0.495/0.479 证据锚点;
+  - 新增/更新单测两块(MODE 5 部分层 A、MODE 3 部分 alpha)。
+- **验证**:
+  - `cargo test -p yu-backend-soft` → 70 / 32 / 2 / 2 / 1 passed;
+  - `cargo test -p yu-backend-wgpu --lib` → 16 passed;
+  - `cargo test -p yu-backend-wgpu --test wgsl_check` → 1 passed;
+  - `cargo build --workspace --all-targets` → rc 0。
+- **版本结论**:0.479 → 0.495 → 0.500 的 MODE 5 状态序列一致,
+  修正不需要按版本门控;主人已在同一场景目视确认白块消失。
+- **台账**:`docs/divergences/DIV-GFX-096-screen-stage1-current-alpha.md`。
+- **残余**:MODE 3/7 的 `D3DRS_TEXTUREFACTOR` RGB 与 alpha 通道未逐项
+  复测;`SPL2101` 的 `SIZE2` 目标矩形动画未逐帧对拍(与本白块无因果)。

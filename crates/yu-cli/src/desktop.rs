@@ -108,6 +108,8 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             .map_err(|d| Failure::usage(format!("--patch: {d}")))?,
         None => yu_engine::patch::PatchSelection::default(),
     };
+    // 运行时翻译文件(与 headless 同一键)。
+    let translate = args.flag("translate").map(PathBuf::from);
     // 宿主默认字体(与 headless 同一套 `font_options`:family 或字体文件)。
     let font_arg = args.flag("font");
     // 旧行为保留:--font 也锁死脚本/游戏内字体选择(诊断用)。
@@ -228,6 +230,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         gpu_adapter: host_tuning.gpu_adapter,
         // GPU 上下文由宿主自建(桌面不注入,走引擎内默认创建)。
         gpu_context: None,
+        render_scale: 1,
         save_root,
         // 桌面宿主:启动时预枚举系统字体,避免第一次打开テキスト页签
         // 付 ~130ms 的 fontdb 枚举(实测)。
@@ -239,10 +242,14 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         save_codec,
         // 补丁编码:缺省按工具产出自动识别,可用 `--patch` 覆盖。
         patch,
-        // 桌面没有注入外置影片后端:auto 等价 builtin;显式 external
-        // 时播片返回“本宿主没有外置解码”的可恢复诊断。
+        translate,
+        // 桌面外置影片后端 = 系统 ffmpeg/ffprobe 子进程(WMV/H.264 等
+        // 非 MPEG-1 的开场片);ffmpeg 缺失时 open 返回可恢复诊断,
+        // `Auto` 选择器回退内置 pl_mpeg(MPEG-1 语料仍可播)。
         movie_backend,
-        movie_external_factory: None,
+        movie_external_factory: Some(yu_engine::engine::MovieHostFactory::new(|| {
+            Box::new(yu_movie_ffmpeg::FfmpegMovieHost::new())
+        })),
         // 窗口图标:从工程根 exe 的 RT_GROUP_ICON 抽(官方 YSIcon.exe
         // 写的就是这份资源),只有桌面宿主用得到。
         with_icon: true,

@@ -14,8 +14,8 @@ use crate::host_paths::{HostPathOverrides, PlatformHome as HostPlatformHome};
 use yu_backend_soft::{frame_has_drawable_output, SoftRenderer};
 use yu_backend_wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
 use yu_gfx::{
-    json, probe_order_from_codes, CompositorFrame, GfxConfig, GfxHost, GfxState, Op, PassTarget,
-    SizeU32, TextureRef, TextureSampler, Viewport,
+    json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig,
+    GfxHost, GfxState, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
 };
 use yu_render_core::{png, RenderPhases, RenderReport, Surface, TextureStore};
 use yu_rt::input::{InputFrame, InputTimeline};
@@ -328,6 +328,12 @@ pub struct EngineOptions {
     pub with_icon: bool,
     /// 文本编码路线(跨平台统一入口)。默认 `Auto`(按产物识别)。
     pub patch: crate::patch::PatchSelection,
+    /// 运行时翻译文件(`translate.json`)。`None` = 零行为变化。
+    ///
+    /// 文件内的条目按 `(script_id, pc)` / `(file, line, seq)` /
+    /// `GOSUB` 参数坐标替换;文件外文本保持原样。译文按当前补丁显示
+    /// codec 编码,CP932 工程自动分配 SJIS 隧道码。
+    pub translate: Option<std::path::PathBuf>,
     /// 全屏影片解码后端(跨平台设置,见
     /// [`yu_rt::event::MovieBackend`])。默认 `Auto`:有宿主注入的外置
     /// 后端就优先用,`open` 失败回退内置 pl_mpeg;`Builtin` 只用内置;
@@ -372,6 +378,7 @@ impl Default for EngineOptions {
             save_codec: None,
             with_icon: false,
             patch: crate::patch::PatchSelection::default(),
+            translate: None,
             movie_backend: yu_rt::event::MovieBackend::Auto,
             movie_external_factory: None,
         }
@@ -908,6 +915,11 @@ pub struct Engine {
 impl Engine {
     pub fn new(project: Project, mut opts: EngineOptions) -> CliResult<Self> {
         let boot_started = Instant::now();
+        // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
+        // 在游戏原字体里,没有回退会画成空白。未翻译模式保持既有调参。
+        if opts.translate.is_some() {
+            opts.tuning.font_fallback = true;
+        }
         let BootBundle {
             mut vm,
             state,
@@ -1854,7 +1866,6 @@ impl Engine {
             );
         }
         let drawable = frame_has_drawable_output(&frame);
-
         // 本帧图层/文本引用的资产必须在 render 前已有 CPU 像素:漏过
         // `CG[FILE]` 声明(例如 `CGACT ID2` 首次引用)或刚被预算回收的 key,
         // 若留到 `plan` 里 `resolve_ref` 才解码,就是角色/差分切换的
@@ -2081,8 +2092,51 @@ impl Engine {
     }
 
     /// 主任务已结束(脚本 `END` 或主脚本走完);宿主据此关闭窗口。
+    ///
+    /// **不要单独用它判“游戏结束”**:555 商业作的 `SYSTEM_START` 主任务
+    /// 会在启动定义链结束后自然走完,title/scenario 子任务仍在跑。宿主应
+    /// 配合 [`Self::live_tasks`](Self::live_tasks)(或 [`Self::lifecycle`])。
     pub fn main_finished(&self) -> bool {
         self.main_finished
+    }
+
+    /// 仍在链上的可调度任务数(主任务之外的 title/scenario 等子任务)。
+    #[must_use]
+    pub fn live_tasks(&self) -> usize {
+        self.vm.as_ref().map_or(0, Vm::live_tasks)
+    }
+
+    /// 只读取脚本变量当前值(证据/诊断用;不执行命令、不写状态)。
+    pub fn read_variable(
+        &self,
+        var: yu_rt::value::VarRef,
+        indices: &[i64],
+    ) -> Option<Result<yu_rt::value::Value, yu_log::Diag>> {
+        self.vm.as_ref().map(|vm| vm.store().read(var, indices))
+    }
+
+    /// 当前鼠标位置(证据/诊断用)。
+    pub fn input_cursor(&self) -> Option<(i64, i64)> {
+        self.vm.as_ref().map(|vm| vm.input().cursor())
+    }
+
+    /// 当前输入计数器(`@_INP` 同口径;证据/诊断用)。
+    pub fn input_inp(&self, index: i64) -> Option<Result<i64, yu_log::Diag>> {
+        self.vm.as_ref().map(|vm| vm.input().inp(index))
+    }
+
+    /// 当前 VM 时钟 `(now_ms, start_ms)`(证据/诊断用)。
+    pub fn vm_time(&self) -> Option<(u32, u32)> {
+        self.vm.as_ref().map(|vm| (vm.tick_now_ms(), vm.start_ms()))
+    }
+
+    /// 只读系统变量(证据/诊断用)。
+    pub fn read_sysvar(
+        &self,
+        id: u16,
+        indices: &[i64],
+    ) -> Option<Result<yu_rt::value::Value, yu_log::Diag>> {
+        self.vm.as_ref().map(|vm| vm.debug_sysvar(id, indices))
     }
 
     /// 最近一次全程序 `END` 的 `RESTART` 标志(官方 `[0x80152c]`)。
@@ -2103,7 +2157,11 @@ impl Engine {
             Lifecycle::Exited {
                 restart: self.restart_requested,
             }
-        } else if self.main_finished {
+        } else if self.main_finished && self.live_tasks() == 0 {
+            // 主任务走完 ≠ 会话结束:v555 的 `SYSTEM_START` 主任务在启动
+            // 定义链结束后自然走完,title/scenario 子任务仍在跑(见
+            // [`Self::main_finished`] 的注记)。只有子任务也为 0 才是
+            // "已无内容推进"。
             Lifecycle::Finished
         } else {
             Lifecycle::Running
@@ -2718,6 +2776,16 @@ impl Engine {
             .unwrap_or([0; 6])
     }
 
+    /// 运行时翻译命中统计(`None` = 未装载翻译文件)。
+    pub fn translation_stats(&self) -> Option<yu_rt::translation::TranslationStats> {
+        self.vm.as_ref().and_then(Vm::translation_stats)
+    }
+
+    /// 翻译表规模:`(WORD, 剧本行, GOSUB 调用点)`。
+    pub fn translation_counts(&self) -> Option<(usize, usize, usize)> {
+        self.vm.as_ref().and_then(Vm::translation_counts)
+    }
+
     /// 取走 `VARACT` 调用点(script/pc),诊断用。
     pub fn take_varact_sites(&mut self, limit: usize) -> Vec<((u32, u32), u64)> {
         self.vm
@@ -3180,6 +3248,16 @@ impl TextureSampler for StoreSampler {
 
 fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     let boot_started = Instant::now();
+    // 启动进度:壳轮询 `host_ui::boot_progress_json()` 显示 spinner。
+    // Drop 保证成功/失败都会把 active 置 false。
+    struct ResetBootProgress;
+    impl Drop for ResetBootProgress {
+        fn drop(&mut self) {
+            crate::host_ui::finish_boot_progress();
+        }
+    }
+    let _boot_progress_reset = ResetBootProgress;
+    crate::host_ui::report_boot_progress("project", "读取工程数据…");
     // 存档根(P4 M-C;2026-10-24 主人令改为默认可写):缺省 = 工程根
     // `save/`(官方原版已备份至 `save-backup-20261024/`,引擎按语义正常
     // 读写);`--save-root`/用例 = 显式重定向目录。
@@ -3195,6 +3273,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", save_root.display())))?;
     let source = project.open_source()?;
     let aux = project.open_aux()?;
+    crate::host_ui::report_boot_progress("mount", "挂载游戏数据…");
     // 脚本密钥:显式优先,否则按 exe 扫描 → 数据自举 → 默认值解析
     // (换钥作品不再停在 `fmt.ybn.key`)。解析结果留痕,便于排查"为什么行为不同"。
     let script_key = project.resolve_script_key(opts.script_key)?;
@@ -3214,7 +3293,33 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         patch_profile.summary(),
         patch_profile.evidence
     );
-    let display = patch_profile.display();
+    let mut display = patch_profile.display();
+    // 运行时翻译:在 Vm::boot 之前装载,保证启动脚本的 GOSUB(角色注册)
+    // 与第一句 WORD 都命中。表里的译文按显示 codec 编码;CP932 工程会
+    // 扩展隧道表,扩展结果必须同时交给 VM 与渲染器。
+    let translation = match &opts.translate {
+        Some(path) => {
+            let loaded = crate::translation::load(
+                path,
+                &patch_profile,
+                source.as_ref(),
+                Some(aux.as_ref()),
+                script_key.bytes,
+            )?;
+            for warning in &loaded.report.warnings {
+                log::warn!(target: "yu-cli::engine", "translate: {warning}");
+            }
+            log::info!(
+                target: "yu-cli::engine",
+                "translate: {} (source={})",
+                loaded.report.summary(),
+                path.display()
+            );
+            display = loaded.display;
+            Some(loaded.table)
+        }
+        None => None,
+    };
     // 补丁字体与编码路线正交(FONTCHANGER 同型):由宿主在渲染器初始化前
     // 强制注入;profile 只带路径与证据,不在这里读 9MiB 字体。
     let patch_font = patch_profile.font.clone();
@@ -3238,12 +3343,24 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         // `FUN_00460c80` 读 `<app>\yssfs.dat`,CRT fread 明文,只接受 0..=3)。
         // 文件缺失/全零 ⇒ 0,与官方等价。
         save_path_type: i64::from(read_save_path_type(project.root(), project.aux_root())),
+        // v555 `PRODUCT[COM=34]`:存档盘剩余字节数(官方 GetDiskFreeSpaceExA)。
+        // 只读查询;失败 ⇒ None,PRODUCT 写 0 并挂号。
+        disk_free_bytes: yu_host_disk::free_bytes(&save_root),
         codecs: patch_profile.codecs(),
         display: display.clone(),
+        translation,
         ..BootConfig::default()
     };
+    crate::host_ui::report_boot_progress("tables", "装载脚本与表…");
     let mut vm = Vm::boot_with_aux(source, Some(aux), boot)
         .map_err(|d| Failure::runtime(format!("boot 失败: {d}")))?;
+    crate::host_ui::report_boot_progress("vm", "初始化虚拟机…");
+    // 独立商业分支运行面:555 商业族(0.500/0.555)安装;旧版不安装,
+    // 保持 c1549eb 行为。0.500 的 `ysc.ybn` 是 121 槽同族表,`TEXT` 等
+    // 处理体已按反编译对拍确认与 v555 同形(`<v500-relirium>`)。
+    if vm.semantics().is_v555_family() {
+        vm.install_other_runtime();
+    }
     // 游戏身份(窗口标题/图标/版本;宿主变量,不参与 VM 语义)。
     // 游戏名与 YU-RIS 版本都取自刚装载的表(数据自证),图标可选读 exe。
     let identity = crate::identity::Identity::from_boot(
@@ -3269,14 +3386,24 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         )));
     }
     let probe_order = {
-        let from_config = probe_order_from_codes(&vm.tables().boot.config.image_ext_order);
+        // 扩展码表按构建换代:0.500 的 1/2 互换、5 换成 `.ydg`
+        // (证据见 `yu_gfx::ImageFormat::from_code_v500`)。
+        let from_config = if vm.tables().boot.yscm.version == 500 {
+            probe_order_from_codes_v500(&vm.tables().boot.config.image_ext_order)
+        } else {
+            probe_order_from_codes(&vm.tables().boot.config.image_ext_order)
+        };
         if from_config.is_empty() {
             yu_gfx::frame::default_probe_order()
         } else {
             from_config
         }
     };
-    let mut gfx_config = GfxConfig::new(viewport).with_display(display.clone());
+    let mut gfx_config = GfxConfig::new(viewport)
+        .with_display(display.clone())
+        // `CGINFO[LINT/LINT2]` 回读:0.500 的 CGINFO 处理体与 v555 同形
+        // (3552B、归一化反编译逐行一致),按钮脚本同一套 `es_button*.yst`。
+        .with_button_number_info(vm.semantics().is_v555_family());
     // 0.255 的 62 字节 YSCF 短头没有扩展名优先序字段(布局已判定为
     // "无该字段");此时把宿主自己的探测序**显式注入**,而不是让内核
     // 在 GfxState 里静默兜底(A5)。V5/V292 仍只认工程 yscfg。
@@ -3284,6 +3411,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         gfx_config = gfx_config.with_image_probe_order(probe_order.clone());
     }
     gfx_config.cg_timing = opts.tuning.cg_timing;
+    crate::host_ui::report_boot_progress("render", "初始化渲染…");
     let mut gfx_state = GfxState::from_tables(vm.tables(), gfx_config)
         .map_err(|d| Failure::runtime(format!("GfxState 构造失败: {d}")))?;
     // 引擎全局纹理过滤真值:`FUN_00460924` 读完 `yscfg.dat` 后**无条件**写
@@ -3345,7 +3473,13 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         // 官方 0.495 架构(REA `0x422ab0` → `0x422c65`):装载只读头部
         // (`ov_time_total`)并建 0.5s 环,音频按需解码;本内核同构
         // (`yu_sound::stream`),不在 tick 里整段解码。
-        let sound_state = Arc::new(Mutex::new(SoundState::new(Box::new(loader))));
+        let sound_state = Arc::new(Mutex::new({
+            let mut sound = SoundState::new(Box::new(loader));
+            // 0.500/0.555 商业族的声音扩展名表含 `.opus`(官方 exe
+            // `0x1d95e0`);旧版只有 `.ogg/.wav`。按语义档门控,不按游戏名。
+            sound.set_probe_opus(vm.semantics().is_v555_family());
+            sound
+        }));
         let yscm = vm.tables().boot.yscm.clone();
         vm.set_sound_host(Box::new(SoundHost::new(sound_state.clone(), yscm)));
         Some(sound_state)
@@ -3371,6 +3505,15 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
                 .save_codec
                 .unwrap_or_else(|| detect_block_codec(project.root()));
             state.set_block_codec(codec);
+            // v555 与 0.495 共用容器 0x1E0,但缩略图描述符是 A=1680/+0x88;
+            // 由语义层决定,不在这里比较版本号。
+            if vm.semantics().save_image == yu_rt::semantics::SaveImageMode::V555 {
+                state.set_image_layout_override(Some(yu_save::image_block::LAYOUT_V555));
+            }
+            // 带 MEM 的商业表(0.481/0.494/0.500/0.555)在同一写盘窗口
+            // 重复预约 DNO 时直接错误返回(0.481 `0x44dc19` / 0.555
+            // `0x44b874:155`);DNO=1024 不是保留号。
+            state.set_duplicate_dno_error(vm.semantics().save_mem_pack);
             // 容器版本 = **官方 exe 的 LOAD 校验常量**,不是 yscfg/引擎版本:
             // 0.495→0x1E0、0.479→0x138、0.466→0x0C0、0.481→0x1E1(REA
             // 2026-11-15)。写错会导致官方弹 yse 108040「セーブデータの
@@ -3549,7 +3692,7 @@ fn detect_save_container_version(root: &std::path::Path) -> Option<u32> {
                 && path
                     .extension()
                     .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
-                && !is_helper_exe(path)
+                && !crate::patch::is_helper_exe(path)
         })
         .filter_map(|path| {
             let len = path.metadata().ok()?.len();
@@ -3585,27 +3728,6 @@ fn detect_save_container_version(root: &std::path::Path) -> Option<u32> {
         }
     }
     None
-}
-
-/// 非游戏本体的辅助 exe(安装器/设置器/本仓库宿主):不参与存档版本探测。
-fn is_helper_exe(path: &std::path::Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        return false;
-    };
-    matches!(
-        stem.to_ascii_lowercase().as_str(),
-        "inst"
-            | "install"
-            | "setup"
-            | "uninst"
-            | "uninstall"
-            | "ysicon"
-            | "yu-cli"
-            | "yu-serve"
-            | "yu-engine"
-            | "エンジン設定"
-            | "セーブファイル設定"
-    )
 }
 
 /// 在窗口内找第一条「寄存器/EAX 与 16 位以内立即数比较」的指令立即数。

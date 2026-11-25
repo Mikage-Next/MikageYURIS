@@ -1276,12 +1276,23 @@ dependencies = [
  "byteorder-lite",
  "color_quant",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2155,6 +2166,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "opus-pure"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da6dcc20af557d030b6f206e75c764bcda8c28a5bd03c73935c7e8fcf5f4f4a"
 
 [[package]]
 name = "orbclient"
@@ -4141,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "yu-backend-soft"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "image",
  "log",
@@ -4157,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "yu-backend-wgpu"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -4180,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "yu-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "log",
  "mimalloc",
@@ -4192,6 +4209,7 @@ dependencies = [
  "yu-gfx",
  "yu-host-desktop",
  "yu-log",
+ "yu-movie-ffmpeg",
  "yu-platform-input",
  "yu-render-core",
  "yu-rt",
@@ -4203,9 +4221,10 @@ dependencies = [
 
 [[package]]
 name = "yu-engine"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "log",
+ "memchr",
  "sha1",
  "sha2",
  "time",
@@ -4215,6 +4234,7 @@ dependencies = [
  "yu-font",
  "yu-format",
  "yu-gfx",
+ "yu-host-disk",
  "yu-log",
  "yu-movie-plmpeg",
  "yu-render-core",
@@ -4226,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "yu-font"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "encoding_rs",
  "fontdb",
@@ -4241,7 +4261,7 @@ dependencies = [
 
 [[package]]
 name = "yu-format"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "libz-sys",
@@ -4250,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "yu-gfx"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "rustc-hash 2.1.3",
  "smallvec",
@@ -4262,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "yu-host-android"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "cpal",
@@ -4286,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "yu-host-desktop"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "cpal",
@@ -4312,8 +4332,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yu-host-disk"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "yu-host-ios"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "log",
  "yu-host-android",
@@ -4321,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "yu-host-wasm"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -4330,14 +4358,14 @@ dependencies = [
 
 [[package]]
 name = "yu-log"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "yu-movie-android"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "log",
  "ndk-sys 0.6.0+11769913",
@@ -4346,8 +4374,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yu-movie-ffmpeg"
+version = "0.5.0"
+dependencies = [
+ "yu-log",
+ "yu-rt",
+]
+
+[[package]]
 name = "yu-movie-plmpeg"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "southstar-codecs",
  "yu-log",
@@ -4356,14 +4392,14 @@ dependencies = [
 
 [[package]]
 name = "yu-platform-input"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "yu-rt",
 ]
 
 [[package]]
 name = "yu-render-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "image",
  "libpng-sys",
@@ -4378,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "yu-rt"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "rustc-hash 2.1.3",
  "smallvec",
@@ -4389,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "yu-save"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "yu-format",
  "yu-log",
@@ -4398,17 +4434,19 @@ dependencies = [
 
 [[package]]
 name = "yu-sound"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "hound",
  "lewton",
+ "opus-pure",
  "yu-log",
  "yu-rt",
+ "yu-vfs",
 ]
 
 [[package]]
 name = "yu-trace"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "yu-log",
  "yu-rt",
@@ -4417,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "yu-vfs"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "yu-format",
@@ -4426,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "yuris-mobile"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "log",

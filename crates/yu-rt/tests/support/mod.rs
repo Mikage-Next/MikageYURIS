@@ -189,6 +189,13 @@ pub struct ProjectBuilder {
     pub sysvars_abi: bool,
     /// 故意省略的表(测"缺表拒启"):`"ysc" | "ysl" | "ysv" | "yst_list" | "yscfg" | "ycd"`。
     pub omit: Vec<&'static str>,
+    /// YSCM 头里的工程版本(默认 495;v555 用例设 555,供按版本裁决的语义分支使用)。
+    pub ysc_version: u32,
+    /// `yscfg` 图像扩展名优先序(默认 0.495 的 `png/bmp/jpg/gif/psb`)。
+    ///
+    /// 0.500 商业族要按 `1=bmp/2=png/5=ydg/...` 摆放;用 `.ydg` 资产做
+    /// `FILEINFO[CGFILE]` 回归时必须把它改成 0.500 顺序。
+    pub image_ext_order: [u8; 8],
 }
 
 impl ProjectBuilder {
@@ -205,6 +212,8 @@ impl ProjectBuilder {
             entry_pc: 0,
             sysvars_abi: false,
             omit: Vec::new(),
+            ysc_version: 495,
+            image_ext_order: [1, 2, 3, 4, 5, 0, 0, 0],
         }
     }
 
@@ -277,8 +286,11 @@ impl ProjectBuilder {
         let mut src = MemSource::new(Codec::Cp932);
         let omit = |k: &str| self.omit.contains(&k);
         if !omit("ysc") {
-            src.insert(b"ysbin/ysc.ybn", build_yscm(&self.commands))
-                .unwrap();
+            src.insert(
+                b"ysbin/ysc.ybn",
+                build_yscm_with_version(&self.commands, self.ysc_version),
+            )
+            .unwrap();
         }
         if !omit("ysl") {
             src.insert(b"ysbin/ysl.ybn", build_yslb(&self.labels))
@@ -293,8 +305,11 @@ impl ProjectBuilder {
                 .unwrap();
         }
         if !omit("yscfg") {
-            src.insert(b"ysbin/yscfg.ybn", build_yscfg(640, 480, b"fixture"))
-                .unwrap();
+            src.insert(
+                b"ysbin/yscfg.ybn",
+                build_yscfg_with_order(640, 480, b"fixture", self.image_ext_order),
+            )
+            .unwrap();
         }
         if !omit("ycd") {
             src.insert(
@@ -335,7 +350,16 @@ pub fn with_v474_extra_slot(mut b: ProjectBuilder) -> ProjectBuilder {
 pub fn default_commands() -> Vec<CommandSpec> {
     vec![
         ("CDDA", vec![]),
-        ("CG", vec![("ID", 1, 0), ("IDNO", 0, 1), ("FILE", 1, 0), ("SX", 0, 0), ("SY", 0, 0)]),
+        (
+            "CG",
+            vec![
+                ("ID", 1, 0),
+                ("IDNO", 0, 1),
+                ("FILE", 1, 0),
+                ("SX", 0, 0),
+                ("SY", 0, 0),
+            ],
+        ),
         ("CGACT", vec![]),
         ("CGEND", vec![("ID", 1, 0), ("IDNO", 0, 1)]),
         ("CGINFO", vec![]),
@@ -1044,9 +1068,13 @@ pub fn default_sysvars() -> Vec<(&'static str, u8, Vec<u32>)> {
 // ---------------------------------------------------------------- 序列化
 
 pub fn build_yscm(commands: &[CommandSpec]) -> Vec<u8> {
+    build_yscm_with_version(commands, 495)
+}
+
+pub fn build_yscm_with_version(commands: &[CommandSpec], version: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"YSCM");
-    out.extend_from_slice(&495u32.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(commands.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     for (name, params) in commands {
@@ -1175,14 +1203,17 @@ pub fn build_ystl(script_count: usize) -> Vec<u8> {
 }
 
 pub fn build_yscfg(w: u16, h: u16, caption: &[u8]) -> Vec<u8> {
+    build_yscfg_with_order(w, h, caption, [1, 2, 3, 4, 5, 0, 0, 0])
+}
+
+/// 同 [`build_yscfg`],但显式给图像扩展名优先序(0.500 夹具用)。
+pub fn build_yscfg_with_order(w: u16, h: u16, caption: &[u8], order: [u8; 8]) -> Vec<u8> {
     let mut out = vec![0u8; 0x4E];
     out[0..4].copy_from_slice(b"YSCF");
     out[4..8].copy_from_slice(&495u32.to_le_bytes());
     out[0x10..0x12].copy_from_slice(&w.to_le_bytes());
     out[0x14..0x16].copy_from_slice(&h.to_le_bytes());
-    out[0x1C] = 1; // png
-    out[0x1D] = 2; // bmp
-    out[0x1E] = 3; // jpg
+    out[0x1C..0x24].copy_from_slice(&order);
     out[0x24] = 1; // ogg
     out[0x25] = 2; // wav
     out[0x4C..0x4E].copy_from_slice(&(caption.len() as u16).to_le_bytes());

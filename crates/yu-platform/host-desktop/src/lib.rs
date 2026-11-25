@@ -1014,6 +1014,13 @@ struct App {
     stepper: stepper::Stepper,
     /// `--step-to`:还要推进到的逻辑帧(`None` = 没有待办)。
     step_to: Option<u64>,
+    /// 诊断:`YU_DUMP_LAYERS_AT=<frame>` 到该逻辑帧时导出一次 SPL 层 PNG。
+    dump_layers_at: Option<u64>,
+    /// 诊断:`YU_DUMP_LAYERS_EVERY=<frames>` 实时运行时按帧周期导出 SPL 层
+    /// + `display.json`(不暂停、不干预交互)。
+    dump_layers_every: Option<u64>,
+    /// 上一次周期导出的逻辑帧(去重)。
+    last_dump_frame: u64,
     /// 上一帧立绘层的表面尺寸(`YURIS_SPL_PROBE` 判异基线)。
     spl_last_sizes: Vec<(String, u32, u32)>,
     /// 每层的退化累计次数(每 60 帧最多报一次,保留频率信息)。
@@ -1156,6 +1163,13 @@ impl App {
             frame_stamps: std::collections::VecDeque::with_capacity(240),
             stepper: step,
             step_to,
+            dump_layers_at: std::env::var("YU_DUMP_LAYERS_AT")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            dump_layers_every: std::env::var("YU_DUMP_LAYERS_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            last_dump_frame: u64::MAX,
             spl_last_sizes: Vec::new(),
             spl_shrunk_seen: std::collections::HashMap::new(),
         })
@@ -1173,6 +1187,38 @@ impl App {
     /// 放在帧边界而不是 UI 闭包里:一次可能写几十帧 PNG/JSONL,不该卡在
     /// egui 的绘制路径中间。失败显式报错(不静默吞)。
     fn pump_capture(&mut self) {
+        // 诊断:到达指定逻辑帧时自动导出一次当前帧 SPL 层。
+        if let Some(target) = self.dump_layers_at {
+            if self.engine.frame() >= target {
+                self.stepper.request_dump_layers();
+                self.dump_layers_at = None;
+            }
+        }
+        // 诊断:实时交互时按帧周期静默导出 SPL 层 + display.json(不暂停)。
+        if let Some(every) = self.dump_layers_every {
+            let frame = self.engine.frame();
+            if every > 0 && frame >= 200 && frame % every == 0 && frame != self.last_dump_frame
+            {
+                let dir = self.stepper.dir().join(format!("f{frame:06}"));
+                // 周期导出取全部已物化层(SPL 显示层 + CGCASH 源层 + SPLBUF
+                // 缓冲层),黑屏定位需要看到「谁有像素、谁只是占位 1×1」。
+                match self.engine.dump_layers(&dir, "") {
+                    Ok(0) => {}
+                    Ok(count) => host_line!(
+                        "yu-desktop: 周期图层导出 f={frame} {count} 个 → {}",
+                        dir.display()
+                    ),
+                    Err(error) => host_error!("yu-desktop: 周期图层导出失败: {error}"),
+                }
+                if let Some(text) = self.engine.display_json() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(error) = std::fs::write(dir.join("display.json"), text) {
+                        host_error!("yu-desktop: 写 display.json 失败: {error}");
+                    }
+                }
+                self.last_dump_frame = frame;
+            }
+        }
         // 「导出图层」:把当前帧的立绘分层写成 PNG,便于肉眼定位脏块。
         if self.stepper.take_dump_layers_request() {
             let dir = self.stepper.dir().to_path_buf();
@@ -1346,7 +1392,7 @@ impl App {
                 ScriptAction::Close => {
                     self.close_requests += 1;
                     let decision = panic_guard::close_decision(
-                        self.engine.main_finished(),
+                        self.engine.lifecycle().is_terminal(),
                         self.close_requests,
                     );
                     match decision {
@@ -2703,8 +2749,10 @@ impl ApplicationHandler for App {
                 // 弹确认框/决定是否 END;宿主不得直接退出。脚本不处理时,
                 // 第二次关闭请求强制退出(宿主兜底,不是引擎语义)。
                 self.close_requests += 1;
-                match panic_guard::close_decision(self.engine.main_finished(), self.close_requests)
-                {
+                match panic_guard::close_decision(
+                    self.engine.lifecycle().is_terminal(),
+                    self.close_requests,
+                ) {
                     CloseAction::Exit => {
                         self.stopping = true;
                         event_loop.exit();
@@ -3183,7 +3231,20 @@ impl ApplicationHandler for App {
                 }
             }
             let pos = self.engine.current_position();
-            if bytes_len > 0 || layout_chars > 0 || draws > 0 || self.frames % 120 == 0 {
+            let slen = |id: u16| {
+                self.engine.debug_var_value(id).and_then(|v| match v {
+                    yu_rt::value::Value::Str(b) => Some(b.len()),
+                    _ => None,
+                })
+            };
+            let (s6120, s6123, s6208, s6209) = (slen(6120), slen(6123), slen(6208), slen(6209));
+            if bytes_len > 0
+                || layout_chars > 0
+                || draws > 0
+                || s6123.unwrap_or(0) > 0
+                || s6208.unwrap_or(0) > 0
+                || self.frames % 120 == 0
+            {
                 // 目标层基图来源链:文本合成只认 `layer.texture`,但一个
                 // `Asset` 键可能由 `CG[FILE]`/`CGACT[COPY2]`/`LOAD` 三条
                 // 路径之一写入。判「该层本该是空白表面还是图片」必须知道
@@ -3212,7 +3273,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 host_line!(
-                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} draws={} runs={} layers={} rep(draws={} glyphs={} missing={} skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} pos={:?}{}",
+                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} draws={} runs={} layers={} rep(draws={} glyphs={} missing={} skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} v1023={:?} v6205={:?} v6240={:?} v6237={:?} v6124={:?} v6125={:?} v1150={:?} v1153={:?} s6120={:?} s6123={:?} s6208={:?} s6209={:?} pos={:?}{}",
                     self.frames,
                     self.engine.frame(),
                     bytes_len,
@@ -3232,6 +3293,18 @@ impl ApplicationHandler for App {
                     font_size.0,
                     font_size.1,
                     origin,
+                    self.engine.debug_var_int(1023),
+                    self.engine.debug_var_int(6205),
+                    self.engine.debug_var_int(6240),
+                    self.engine.debug_var_int(6237),
+                    self.engine.debug_var_int(6124),
+                    self.engine.debug_var_int(6125),
+                    self.engine.debug_var_int(1150),
+                    self.engine.debug_var_int(1153),
+                    s6120,
+                    s6123,
+                    s6208,
+                    s6209,
                     pos,
                     draw_detail
                 );
@@ -3531,7 +3604,10 @@ impl ApplicationHandler for App {
         }
         self.update_cursor_presentation();
         // 脚本 `END`(主任务结束)→ 正常收尾。
-        if self.engine.main_finished() {
+        // v555 的主任务走完后 title/scenario 子任务仍在跑,必须用
+        // `lifecycle()`(内部已排除 live_tasks>0);单用 `main_finished`
+        // 会让窗口在启动链刚跑完时提前退出。
+        if self.engine.lifecycle().is_terminal() {
             self.stopping = true;
             event_loop.exit();
             return;

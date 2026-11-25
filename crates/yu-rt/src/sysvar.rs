@@ -34,6 +34,10 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
         ));
     };
     let name = decl.name.as_str();
+    // 独立运行面(精确 555)优先;None 时走共享旧路径。
+    if let Some(result) = vm.other_sysvar_get(st, var, indices) {
+        return result;
+    }
     match name {
         // ---- 循环计数器 --------------------------------------------------
         // 手册 `control/loop.html`:「システム変数 @_LC が、ループカウンタとして

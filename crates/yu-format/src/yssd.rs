@@ -26,8 +26,8 @@
 //!   `YSSnp.dll`)。读侧按实际流分流,写侧按 [`BlockCodec`] 选;
 //! - `btype 2`(多变量):**外层裸多子块流、内层子块各自压缩**
 //!   (见 [`parse_multi_payload`]),外层不当压缩流解;
-//! - `DNO=1024`:嵌套容器槽 = `u32 inner_len | u32 len_b | zlib(内层 YSSD)`,
-//!   不是普通单层块(见 `docs/divergences/DIV-RT-056`)。
+//! - `DNO=1024`:`SAVE[MEM=99999]` 的 500 槽内存包(12 字节块头 + 500 条
+//!   `raw_len|comp_len|zlib`),不是普通单层块(见 `DIV-RT-056/075`)。
 //!
 //! 净室声明:实现为本仓库新写;flate2(双后端下 C zlib 优先)用于保证
 //! `compress2(level=1)` 逐字节复现。
@@ -229,9 +229,23 @@ pub fn zlib_decompress(
 /// 一致由 `tests/yssd_roundtrip.rs` 对全部官方产物断言)。
 #[must_use]
 pub fn zlib_compress_level1(raw: &[u8]) -> Vec<u8> {
+    zlib_compress(raw, 1)
+}
+
+/// v555 缩略图块专用的 zlib level 9(`78 da`)。
+///
+/// 证据:官方 `<v555-kuro>/save00001.sd` DNO=3 的压缩流按 zlib level 8/9
+/// 重压**逐字节一致**;同文件的变量块仍可是 Snappy,说明图像块有独立
+/// 压缩路径。
+#[must_use]
+pub fn zlib_compress_level9(raw: &[u8]) -> Vec<u8> {
+    zlib_compress(raw, 9)
+}
+
+fn zlib_compress(raw: &[u8], level: u32) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(
         Vec::with_capacity(raw.len() / 2 + 64),
-        flate2::Compression::new(1),
+        flate2::Compression::new(level),
     );
     // Vec 的 Write 永不失败(容量不足只会扩容)。
     let _ = encoder.write_all(raw);
@@ -475,11 +489,11 @@ impl BlockCodec {
     /// (解码始终先试 zlib 再试 snappy)。
     ///
     /// 只有**单层压缩流**的块才能判定:`btype 2` 的载荷是外层裸多子块流、
-    /// `DNO=1024` 是嵌套容器(`u32 | u32 | zlib`),两者都不该拿去做 RFC1950
-    /// 头校验 —— 那会把 zlib 存档误判成 Snappy。这两种形态返回 `None`。
+    /// `DNO=1024` 是 500 条槽表,两者都不该拿去做 RFC1950 头校验 ——
+    /// 那会把 zlib 存档误判成 Snappy。这两种形态返回 `None`。
     #[must_use]
     pub fn detect(entry: &YssdEntry) -> Option<Self> {
-        if entry.dno == NESTED_CONTAINER_DNO || entry.btype > 1 {
+        if entry.dno == MEM_PACK_DNO || entry.btype > 1 {
             return None;
         }
         Some(if looks_like_zlib(&entry.compressed) {
@@ -490,9 +504,9 @@ impl BlockCodec {
     }
 }
 
-/// `DNO=1024` 是嵌套容器槽(`u32 inner_len | u32 len_b | zlib(内层 YSSD)`),
-/// 不是普通单层块;见 `docs/divergences/DIV-RT-056`。
-pub const NESTED_CONTAINER_DNO: u32 = 1024;
+/// `DNO=1024` 是 `SAVE[MEM=99999]` 的 500 槽内存包(见 `DIV-RT-056/075`),
+/// 不是普通单层块。
+pub const MEM_PACK_DNO: u32 = 1024;
 
 /// RFC1950 头:CMF 低 4 位 = 8(deflate),且 `(CMF<<8 | FLG) % 31 == 0`。
 fn looks_like_zlib(src: &[u8]) -> bool {
@@ -519,13 +533,35 @@ pub fn encode_block_body_with(
     raw_payload: &[u8],
 ) -> Vec<u8> {
     let compressed = codec.compress(raw_payload);
+    assemble_block_body(btype, strict, var_id, raw_payload.len(), &compressed)
+}
+
+/// 同 [`encode_block_body`],压缩层固定 zlib level 9(v555 缩略图块)。
+#[must_use]
+pub fn encode_block_body_zlib9(
+    btype: u8,
+    strict: u8,
+    var_id: u16,
+    raw_payload: &[u8],
+) -> Vec<u8> {
+    let compressed = zlib_compress_level9(raw_payload);
+    assemble_block_body(btype, strict, var_id, raw_payload.len(), &compressed)
+}
+
+fn assemble_block_body(
+    btype: u8,
+    strict: u8,
+    var_id: u16,
+    raw_len: usize,
+    compressed: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + compressed.len());
     out.push(btype);
     out.push(strict);
     out.extend_from_slice(&var_id.to_le_bytes());
     out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&compressed);
+    out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+    out.extend_from_slice(compressed);
     out
 }
 

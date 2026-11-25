@@ -16,6 +16,7 @@
 
 pub mod capture;
 pub mod engine;
+pub mod export;
 pub mod host_clock;
 pub mod host_paths;
 pub mod host_ui;
@@ -25,6 +26,7 @@ pub mod keys;
 pub mod movie;
 pub mod output;
 pub mod patch;
+pub mod translation;
 pub mod project;
 pub mod sha;
 

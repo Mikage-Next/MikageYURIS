@@ -173,6 +173,12 @@ pub struct BootConfig {
     /// `FUN_00427350` case 112 = `MOVSX EBP,byte [0x801324]`。
     /// 缺省 0 = 文件缺失/全零(两种在官方都等价于 0)。
     pub save_path_type: i64,
+    /// 存档盘剩余字节数(v555 `PRODUCT[COM=34]` 的宿主能力)。
+    ///
+    /// 官方 `0x45c1d0` 是 `GetDiskFreeSpaceExA(path, &free, …)`,结果写 LET。
+    /// 该值不是引擎状态,必须由宿主按存档根计算;`None` = 宿主未提供,
+    /// `PRODUCT[COM=34]` 写 0 并留 aligned-stub(不猜磁盘容量)。
+    pub disk_free_bytes: Option<u64>,
     /// `MATH[RND]` 的 MT19937 种子(引擎用 `GetTickCount`,非确定)。
     /// 缺省 5489 = MT19937 参考种子,保证同输入同输出(DIV-RT-014)。
     pub rng_seed: u32,
@@ -188,6 +194,8 @@ pub struct BootConfig {
     pub codecs: CodecConfig,
     /// 显示层逐脚本/逐载荷/隧道配置;只进 bytes→Unicode 边界。
     pub display: DisplayConfig,
+    /// 运行时翻译表(宿主从 `translate.json` 装载;`None` = 零行为变化)。
+    pub translation: Option<crate::translation::TranslationTable>,
 }
 
 /// 宿主注入的路径系统变量(`basic/svariable.html`)。
@@ -218,11 +226,13 @@ impl Default for BootConfig {
             dx_mode: 0,
             window_init_pos: 0,
             save_path_type: 0,
+            disk_free_bytes: None,
             rng_seed: 5489,
             // 事件流记录开关(默认开;结构体字段文档有完整说明)。
             record_events: true,
             codecs: CodecConfig::default(),
             display: DisplayConfig::default(),
+            translation: None,
         }
     }
 }
@@ -512,6 +522,11 @@ pub struct Vm {
     /// 编译器表回退源(工程根/SDK);脚本与其余表仍从 `src` 读。
     aux: Option<Box<dyn yu_vfs::DataSource>>,
     tables: TableSet,
+    /// 已装载表的语义形态(启动时派生一次;行为门控的唯一来源)。
+    ///
+    /// 处理器不得直接比较 `tables.boot.yscm.version`(见
+    /// [`crate::semantics::SemanticProfile`])。
+    semantics: crate::semantics::SemanticProfile,
     /// `GOSUB`/`GO` 常量标签按调用点缓存(`(script_id, pc)` → 目标)。
     /// 标签表在启动装载后不变,窗口内无变量引用 ⇒ 每次结果相同。
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
@@ -578,6 +593,8 @@ pub struct Vm {
     window_init_pos: i64,
     /// `@_SAVE_PATH_TYPE`(宿主从 `yssfs.dat` 读入;见 `BootConfig`)。
     save_path_type: i64,
+    /// 存档盘剩余字节数(v555 `PRODUCT[COM=34]`;宿主注入)。
+    disk_free_bytes: Option<u64>,
     /// `MATH[RND]` 的 MT19937(DIV-RT-014)。
     rng: crate::rng::Mt19937,
     record_events: bool,
@@ -610,10 +627,21 @@ pub struct Vm {
     text_layer_probe: Option<Box<dyn FnMut(&[u8]) -> Option<(i64, i64)>>>,
     /// 执行层全局字符串 codec(官方汉化版全局 GBK)。
     script_codec: yu_format::Codec,
+    /// `VARINFO[SJISCODE]` 的汉化补丁兼容映射。
+    ///
+    /// 部分汉化版**没有重编译剧本词法器**(脚本仍按 CP932 前导范围
+    /// `0x81..0x9F`/`0xE0..0xFC` 判词),而是在 exe 里把
+    /// `VARINFO[SJISCODE]` 的返回值改成 CP932 范围内的伪码
+    /// (实测 `<v555-pieces>` 汉化 exe VA `0x455b10`:`mov eax,0x824F`)。
+    /// 内核在启动期自检「执行 codec 非 CP932 + 词法器脚本仍是 CP932
+    /// 范围」时启用该值;正常 CP932 工程、原生 GBK 词法器工程保持 `None`。
+    sjis_lead_remap: Option<u16>,
     /// 路径/文件名 codec(通常 CP932;补丁不改文件名)。
     name_codec: yu_format::Codec,
     /// 显示层配置(逐脚本 codec/隧道;不参与执行)。
     display: DisplayConfig,
+    /// 运行时翻译表(三个入口共享;见 [`crate::translation`])。
+    pub(crate) translation: Option<crate::translation::TranslationTable>,
     /// `@_MENUCODE`(手册:最後に選択されたメニュー項目の CODE 値;○ 可赋值)。
     menu_code: i64,
     /// `@_WINDOW_EXEC_MAX/MIN/CLOSE/CAPTION`:窗口按钮/尺寸事件的按下状态。
@@ -687,6 +715,15 @@ pub struct Vm {
     /// 剪贴板文本镜像(CP932 原始字节)。`CLIPACT` 写、`CLIPINFO` 读;
     /// 宿主可经 [`Vm::set_clipboard`] 注入外部剪贴板内容。
     clipboard: Vec<u8>,
+    /// 独立商业分支运行面状态（仅在精确 555 安装；旧版 None）。
+    pub(crate) other: Option<crate::other::State>,
+    /// v555 `_DROPFILE` / `_DROPFILE_NUM`:`PRODUCT[COM=21/24]` 的枚举结果
+    /// (只有文件名,不含 `PSTR` 目录前缀)。555 的场景加载器用这对系统
+    /// 变量把 `scenario/` 下的文件逐个交给 `TEXT[FILE]`/标签表。
+    drop_files: Vec<Vec<u8>>,
+    /// 最近一次 `TEXT[FILE]` 写入的行数(v555 `PRODUCT[COM=23]` 的行数
+    /// 来源;555 的 label lexer 在每份文件后调用 `COM=23` 取行数)。
+    last_text_lines: usize,
     /// `ERROR` 的逐命令启用表(引擎 `0x689b00`;默认全 1,REA `0x462124`)。
     command_enable: Vec<u8>,
     unimplemented_cmds: BTreeMap<String, u64>,
@@ -696,6 +733,9 @@ pub struct Vm {
     /// `TASKINFO` LET 类型不符诊断的「只报一次」去重集(按 query + 目标类型)。
     /// 引擎每次都会打印错误(`0x465cdc`),但脚本热循环里重复报告只会刷屏。
     taskinfo_type_reported: std::collections::BTreeSet<String>,
+    /// v555 自定界补读的分歧记录「只报一次」去重集
+    /// (`(script_id, pc, 参数槽)`;见 `SemanticProfile::window_payload`)。
+    window_payload_reported: std::collections::BTreeSet<(u32, u32, u16)>,
     /// 事件队列容量上限(任务书 E R10:长跑不得无界增长)。
     event_capacity: usize,
     /// 因容量上限被丢弃的最旧事件数(可观测,不静默)。
@@ -705,7 +745,9 @@ pub struct Vm {
     /// 命令名按 `(cur_script, cur_pc)` 从取指缓存惰性取,不逐条克隆 Rc。
     cur_script: u32,
     cur_pc: u32,
-    cur_task: String,
+    /// 当前任务 id。`other` 运行面按借用查 GOSUB 栈(仅首次插入才 clone),
+    /// 因此需要 crate 内可见。
+    pub(crate) cur_task: String,
     /// `cur_task` 对应的调度器序号(序号不变就不重写字符串)。
     cur_task_seq: u64,
     /// 本步可见的任务链投影(`TASKINFO` 的数据源;泵期间调度器被借出)。
@@ -779,7 +821,9 @@ impl Vm {
         cfg: BootConfig,
     ) -> Result<Self, Diag> {
         let mut tables = TableSet::load_from(src.as_ref(), aux.as_deref(), cfg.script_key)?;
-        let handler_of = crate::vm::handlers::build_handler_table(&tables.boot.yscm);
+        let semantics = crate::semantics::SemanticProfile::from_boot(&tables.boot);
+        let handler_of =
+            crate::vm::handlers::build_handler_table(&tables.boot.yscm, &semantics);
         let param_plans = build_param_plans(&tables.boot.yscm);
 
         // 入口标签(引擎 `FUN_00451e90` 按名字查 ysl;strcmp 字节级)。
@@ -847,9 +891,14 @@ impl Vm {
             src,
             aux,
             tables,
+            semantics,
             label_cache: rustc_hash::FxHashMap::default(),
             scheduler: Scheduler::new(),
-            store: VariableStore::new(),
+            store: {
+                let mut store = VariableStore::new();
+                store.partial_index = semantics.partial_index;
+                store
+            },
             exec: rustc_hash::FxHashMap::default(),
             exec_slot: None,
             exec_slot_seq: u64::MAX,
@@ -884,6 +933,7 @@ impl Vm {
             dx_mode: cfg.dx_mode,
             window_init_pos: cfg.window_init_pos,
             save_path_type: cfg.save_path_type,
+            disk_free_bytes: cfg.disk_free_bytes,
             rng: crate::rng::Mt19937::new(cfg.rng_seed),
             record_events: cfg.record_events,
             handler_of,
@@ -896,8 +946,10 @@ impl Vm {
             text: crate::text::TextState::with_codec(cfg.display.default),
             text_layer_probe: None,
             script_codec: cfg.codecs.script,
+            sjis_lead_remap: None,
             name_codec: cfg.codecs.name,
             display: cfg.display,
+            translation: cfg.translation,
             menu_code: 0,
             window_exec_max: 0,
             window_exec_min: 0,
@@ -927,11 +979,15 @@ impl Vm {
             dialogs: Vec::new(),
             next_dialog_id: 1,
             clipboard: Vec::new(),
+            other: None,
+            drop_files: Vec::new(),
+            last_text_lines: 0,
             command_enable: vec![1u8; 128],
             unimplemented_cmds: BTreeMap::new(),
             unimplemented_reported: std::collections::BTreeSet::new(),
             aligned_stub_reported: std::collections::BTreeSet::new(),
             taskinfo_type_reported: std::collections::BTreeSet::new(),
+            window_payload_reported: std::collections::BTreeSet::new(),
             event_capacity: DEFAULT_EVENT_CAPACITY,
             events_dropped: 0,
             cur_script: script_id,
@@ -948,6 +1004,7 @@ impl Vm {
         let restore = vm.build_globals_restore();
         vm.globals_restore = restore;
         vm.apply_script_locals(script_id);
+        vm.detect_legacy_cp932_lexer();
 
         vm.exec.insert(
             MAIN_TASK_ID.to_string(),
@@ -1127,7 +1184,18 @@ impl Vm {
         &self.tables
     }
 
+    /// 已装载表的语义形态(启动时派生一次;行为门控的唯一来源)。
+    ///
+    /// 处理器/宿主判断跨版本语义时用本访问器,不要直接比较
+    /// `tables().boot.yscm.version`。
+    pub fn semantics(&self) -> crate::semantics::SemanticProfile {
+        self.semantics
+    }
+
     /// 可变表集合(预装载脚本 / 诊断用)。
+    ///
+    /// **不要替换 `boot.yscm`**:`semantics()` 是 boot 时按 `yscm` 头版本
+    /// 派生的快照,替换命令表会让门控与表事实脱节。需要换表请重新 boot。
     pub fn tables_mut(&mut self) -> &mut TableSet {
         &mut self.tables
     }
@@ -1232,6 +1300,16 @@ impl Vm {
         self.save_host = Some(host);
     }
 
+    /// 安装独立运行面（仅精确 555 由引擎调用；旧版不调用）。
+    pub fn install_other_runtime(&mut self) {
+        crate::other::install(self);
+        crate::other::apply_initial_script_statics(self);
+    }
+
+    pub(crate) fn main_script_id(&self) -> Option<u32> {
+        self.exec.get(MAIN_TASK_ID).map(|st| st.script_id)
+    }
+
     /// 取走存档宿主。
     pub fn take_save_host(&mut self) -> Option<Box<dyn crate::event::SaveHost>> {
         self.save_host.take()
@@ -1319,6 +1397,25 @@ impl Vm {
         self.start_ms
     }
 
+    /// 只读系统变量(证据/诊断用;不执行脚本、不改脚本/变量状态;
+    /// 只清空读侧诊断队列,避免污染下一条命令的位置)。
+    pub fn debug_sysvar(&self, id: u16, indices: &[i64]) -> Result<Value, yu_log::Diag> {
+        let st = ExecState::new(0, 0);
+        let result = crate::sysvar::read(
+            self,
+            &st,
+            crate::value::VarRef::new(crate::value::VarSpace::At, id),
+            indices,
+        );
+        // 诊断读取不在命令上下文:读侧静默回退的入队诊断若留到下一次
+        // `step_command` 会被挂到错误的 script/pc。这里读出即丢弃,
+        // 避免污染;脚本路径的诊断仍由 `step_command` 正常发出。
+        if let Some(state) = self.other.as_ref() {
+            state.read_diags.borrow_mut().clear();
+        }
+        result
+    }
+
     /// 宿主注入的本地时间基准(`@_TIME`;`None` = 确定性注入时钟)。
     pub fn local_time(&self) -> Option<HostLocalTime> {
         self.local_time
@@ -1332,8 +1429,98 @@ impl Vm {
         &self.argv
     }
 
+    /// v555 `_DROPFILE_NUM`:最近一次 `PRODUCT[COM=21/24]` 枚举的文件数。
+    #[must_use]
+    pub fn drop_files_len(&self) -> usize {
+        self.other
+            .as_ref()
+            .map_or(self.drop_files.len(), |state| state.drop_files.len())
+    }
+
+    /// v555 `_DROPFILE(i)`:枚举结果第 `i` 个**文件名**(不含目录前缀)。
+    #[must_use]
+    pub fn drop_file(&self, index: usize) -> Option<&[u8]> {
+        match self.other.as_ref() {
+            Some(state) => state.drop_files.get(index).map(Vec::as_slice),
+            None => self.drop_files.get(index).map(Vec::as_slice),
+        }
+    }
+
+    /// 最近一次 `TEXT[FILE]` 的行数(v555 `PRODUCT[COM=23]` 来源)。
+    #[must_use]
+    pub fn last_text_lines(&self) -> usize {
+        self.other
+            .as_ref()
+            .map_or(self.last_text_lines, |state| state.last_text_lines)
+    }
+
+    /// 仍在链上、可被调度的任务数(宿主判“主任务走完但子任务仍在跑”用)。
+    #[must_use]
+    pub fn live_tasks(&self) -> usize {
+        self.scheduler.live_tasks()
+    }
+
+    /// 有执行栈的任务快照 `(任务名, 脚本号, pc)`(诊断/取证用)。
+    ///
+    /// 只读观察:不改变调度、不推进 pc。按键名排序,保证同一状态输出稳定。
+    #[must_use]
+    pub fn task_positions(&self) -> Vec<(String, u32, u32)> {
+        let mut out: Vec<(String, u32, u32)> = self
+            .exec
+            .iter()
+            .map(|(name, state)| (name.clone(), state.script_id, state.pc))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 当前正在执行的任务 id(独立运行面按任务分栈用)。
+    pub(crate) fn current_task(&self) -> &str {
+        &self.cur_task
+    }
+
+    /// v555 `PRODUCT[COM=21/24]`:按 VFS 目录前缀填充 `_DROPFILE` 表。
+    ///
+    /// 官方处理体在宿主文件系统/引擎路径表上枚举(COM 21 `FindFirstFileA`、
+    /// COM 24 扫描引擎文件表);本内核把同一语义落到**已挂载数据源**
+    /// (`src` → `aux`),这样封包内的 `scenario/` 与散盘覆盖层都能看到。
+    /// 只返回直接子文件的名字(与官方 `cFileName` 一致;目录项按官方
+    /// COM 21 的写法带 `/` 后缀,本函数保留,调用方自会拼接)。
+    ///
+    /// 上限 0x2000 与官方拖放表一致(`FUN_0045a785` 的比较常量)。
+    /// 读取已挂载数据源(`src` → `aux`)某前缀下的直接子文件。
+    ///
+    /// 中性能力:旧版不调用;独立运行面 `PRODUCT[COM=21/24]` 用它填充
+    /// `_DROPFILE`。上限 0x2000 与官方拖放表一致。
+    pub(crate) fn list_asset_dir(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(key) = yu_vfs::LookupKey::new(prefix, yu_vfs::Codec::Cp932) else {
+            return Vec::new();
+        };
+        let entries = match self.src.list(&key) {
+            Ok(entries) => entries,
+            Err(_) => match self.aux.as_ref().map(|aux| aux.list(&key)) {
+                Some(Ok(entries)) => entries,
+                _ => return Vec::new(),
+            },
+        };
+        entries
+            .into_iter()
+            .filter(|e| !matches!(e.kind, yu_vfs::EntryKind::Dir))
+            .map(|e| e.name)
+            .take(0x2000)
+            .collect()
+    }
+
     pub fn screen(&self) -> (u32, u32) {
         self.screen
+    }
+
+    /// 运行期改写引擎屏幕尺寸(`SYSTEM[SX,SY]`,官方 `0x47f2f4`)。
+    ///
+    /// 只改 VM 侧事实(`_SCREEN_SIZE_X/Y` 的读取源);渲染目标的重建由宿主
+    /// 消费域事件完成(官方同时重建后缓冲,本内核端口尚未接线)。
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        self.screen = (width, height);
     }
 
     /// 取某任务的执行位快照(诊断 / TASKINFO 用)。
@@ -1398,6 +1585,11 @@ impl Vm {
         self.save_path_type
     }
 
+    /// 存档盘剩余字节数(宿主注入;`None` = 未提供)。
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        self.disk_free_bytes
+    }
+
     /// `@_TEXT_NUM`:工程文本总数。
     ///
     /// 引擎在装载 `ysbin/yst.ybn` 时把其头部的 text_total 写进 `[0x80174c]`
@@ -1410,8 +1602,12 @@ impl Vm {
         self.text_total
     }
 
+    /// `@_SYSTEM_VERSION` 的引擎版本号。
+    ///
+    /// 与行为门控共用 [`Self::semantics`] 的派生值(同一来源),不另行
+    /// 读取 `tables.boot.yscm.version`。
     pub fn engine_version(&self) -> u32 {
-        self.tables.boot.yscm.version
+        self.semantics.ysc_version
     }
 
     /// 系统变量 ABI 表(名字/类型/维数)。
@@ -1496,6 +1692,14 @@ impl Vm {
     }
 
     /// 文本层状态快照(诊断/探针;渲染走 [`Self::text_frame`])。
+    pub(crate) fn text_window_none(&self) -> bool {
+        self.text.window().is_none()
+    }
+
+    pub(crate) fn text_line_complete_now(&self) -> bool {
+        self.text.line_complete()
+    }
+
     pub fn text_state(&self) -> crate::text::TextSnapshot {
         crate::text::TextSnapshot::from(&self.text)
     }
@@ -1536,6 +1740,36 @@ impl Vm {
         self.text_layer_probe = probe;
     }
 
+    /// 注入/替换运行时翻译表(`None` 恢复原文行为)。
+    ///
+    /// 只影响之后执行的 `WORD`/`GOSUB` 与随后装载的 `TEXT[FILE]`;已经
+    /// 进入 `$_TEXT` 的字节不回溯改写。
+    pub fn set_translation(&mut self, translation: Option<crate::translation::TranslationTable>) {
+        self.translation = translation;
+        // 文本常量在 fill_cmd 构建缓存时重写;换表后必须让缓存重建。
+        self.cmd_cache.clear();
+    }
+
+    /// 当前翻译表统计(`None` = 未装载翻译)。
+    #[must_use]
+    pub fn translation_stats(&self) -> Option<crate::translation::TranslationStats> {
+        self.translation
+            .as_ref()
+            .map(crate::translation::TranslationTable::stats)
+    }
+
+    /// 翻译表规模:`(WORD 条数, 剧本行条数, GOSUB 调用点条数)`。
+    #[must_use]
+    pub fn translation_counts(&self) -> Option<(usize, usize, usize)> {
+        self.translation.as_ref().map(|table| {
+            (
+                table.word_count(),
+                table.scenario_count(),
+                table.call_count(),
+            )
+        })
+    }
+
     /// 注入目标层表面宽高(引擎每 tick 从 gfx 当前状态查询后推入)。
     pub fn set_text_window(&mut self, size: Option<(i64, i64)>) {
         self.text.set_window(size);
@@ -1566,6 +1800,73 @@ impl Vm {
         self.script_codec
     }
 
+    /// 汉化补丁自检:执行文本不是 CP932,但剧本词法器仍按 CP932 前导
+    /// 范围编译时,启用 `VARINFO[SJISCODE]` 的伪码映射。
+    ///
+    /// 证据:`<v555-pieces>` 汉化 exe(v555)VA `0x455b10` 把
+    /// `shl eax,8 / movzx ecx,[edx+1] / add eax,ecx` 改成
+    /// `mov eax,0x824F`;对应汉化包没有重编译
+    /// `es_scenario_lexer.yst`(仍判 `0x81..0x9F`/`0xE0..0xFC`)。
+    /// 自检按**数据**而不是游戏名:词法器脚本里出现 CP932 范围常量
+    /// `129/159/224/252` 才启用;原生 GBK 词法器(如 `<v555-2>`)
+    /// 出现 `129/198/201/252`,不启用。
+    fn detect_legacy_cp932_lexer(&mut self) {
+        use crate::semantics::SjisCodeMode;
+        if self.semantics.varinfo_sjis != SjisCodeMode::FirstChar
+            || self.script_codec == yu_format::Codec::Cp932
+        {
+            return;
+        }
+        let entries: Vec<(u32, Vec<u8>)> = self
+            .tables
+            .boot
+            .scripts
+            .entries
+            .iter()
+            .map(|e| (e.index, e.path.clone()))
+            .collect();
+        let mut hit = None;
+        'outer: for pass in 0..2 {
+            for (sid, path) in &entries {
+                let lower = String::from_utf8_lossy(path).to_ascii_lowercase();
+                let wanted = if pass == 0 {
+                    lower.contains("lexer")
+                } else {
+                    lower.contains("scenario")
+                };
+                if !wanted {
+                    continue;
+                }
+                let Ok(script) = self
+                    .tables
+                    .load_script(self.src.as_ref(), *sid)
+                    .map(|s| s.clone())
+                else {
+                    continue;
+                };
+                let style = script_lead_range_style(&script, &self.tables.boot.yscm);
+                if style != LeadRangeStyle::None {
+                    hit = Some((style, self.tables.script_path(*sid)));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((style, path)) = hit else { return };
+        if style == LeadRangeStyle::Cp932 {
+            self.sjis_lead_remap = Some(0x824F);
+            self.emit_diag(diag::info(
+                code::rt::SYSVAR_COMPAT,
+                Boundary::Script,
+                format!(
+                    "汉化补丁兼容:执行文本 codec={:?},剧本词法器 {path} 仍按 CP932 \
+                     前导范围编译;`VARINFO[SJISCODE]` 按官方汉化 exe 补丁返回 0x824F\
+                     (证据:VA 0x455b10 mov eax,0x824F)",
+                    self.script_codec
+                ),
+            ));
+        }
+    }
+
     /// 路径/文件名 codec。
     pub(crate) fn name_text_codec(&self) -> yu_format::Codec {
         self.name_codec
@@ -1577,6 +1878,12 @@ impl Vm {
         // 官方 `0x446b98`(id 0x7a)只把 RHS 逐字节拷进 `[state+0x38]`,
         // 不重建 `+0x3c/+0x40..+0x5c` 表、不动游标(DIV-RT-032)。
         self.text.bytes = bytes;
+    }
+
+    /// 清系统文本缓冲(`TEXT[CLEAR=1]` 的通用能力;独立运行面的
+    /// `TEXT[FILE,CLEAR]` 也复用同一状态操作)。
+    pub(crate) fn clear_text(&mut self) {
+        self.text.clear();
     }
 
     /// 替换 `$_TEXT_FLAG` 控制字节流。
@@ -2218,6 +2525,26 @@ impl Vm {
         }
     }
 
+    /// 同一条命令的**不同变体**(如 `PRODUCT` 的 `COM=`)各只报一次,
+    /// 但命令计数仍记在原命令名下。
+    pub(crate) fn report_unimplemented_variant(
+        &mut self,
+        command: &str,
+        variant: &str,
+        detail: &str,
+    ) {
+        match self.unimplemented_cmds.get_mut(command) {
+            Some(hit) => *hit += 1,
+            None => {
+                self.unimplemented_cmds.insert(command.to_string(), 1);
+            }
+        }
+        let key = format!("{command}/{variant}");
+        if self.unimplemented_reported.insert(key) {
+            self.report(diag::cmd_unimplemented(command, detail.to_string()));
+        }
+    }
+
     /// aligned-stub 命令(MIDI 族 `0x44aa40/60/80`、CDDA `0x429fb0`):
     /// 官方 0.495 处理体是空桩,内核同型对齐 —— **不计挂号表**(它不是
     /// 未实现),只以 Info 诊断标注归属,每个命令名只报一次(事件流不刷屏)。
@@ -2248,16 +2575,32 @@ impl Vm {
 
     fn ensure_script(&mut self, script_id: u32) -> Result<(), Diag> {
         if self.tables.script(script_id).is_some() {
+            if let Some(result) = self.other_on_script_loaded(script_id) {
+                result?;
+            }
             return Ok(());
         }
         self.tables.load_script(self.src.as_ref(), script_id)?;
         self.apply_script_locals(script_id);
+        if let Some(result) = self.other_on_script_loaded(script_id) {
+            result?;
+        }
         Ok(())
     }
 
     /// 取出当前 pc 的命令视图(写入复用缓冲;每命令零次 Vec/String 分配)。
     fn fill_cmd(&mut self, st: &ExecState, cmd: &mut Cmd) -> Result<(), Diag> {
         self.ensure_script(st.script_id)?;
+        // 先取走译文:下面 `script` 借用 `self.tables` 到循环结束,期间不能再
+        // 可变借用 `self`。文本常量是站点级数据,克隆成本只在缓存首次构建。
+        let literal_entries = self
+            .translation
+            .as_ref()
+            .map(|table| table.literals_for(st.script_id, st.pc))
+            .unwrap_or_default();
+        let mut literal_applied = 0usize;
+        let mut literal_missing = 0usize;
+        let mut literal_errors: Vec<String> = Vec::new();
         let script = self.tables.script(st.script_id).expect("刚刚装载");
         let Some(group) = script.group(st.pc as usize) else {
             return Err(diag::fatal(
@@ -2298,8 +2641,13 @@ impl Vm {
             }
         };
         cmd.windows.clear();
-        for rec in script.group_windows(st.pc as usize) {
-            let payload = script.window_payload(rec).ok_or_else(|| {
+        let record_delimited = self.semantics.window_payload
+            == crate::semantics::WindowPayloadMode::RecordDelimited;
+        let window_codec = self.script_codec;
+        // 555 自定界补读的窗口(只报一次;记录 (参数槽, 声明长度, 实际长度))。
+        let mut stale_windows: Vec<(u8, u32, u32)> = Vec::new();
+        for (window_index, rec) in script.group_windows(st.pc as usize).iter().enumerate() {
+            let strict = script.window_payload(rec).ok_or_else(|| {
                 diag::fatal(
                     code::fmt::OUT_OF_BOUNDS,
                     Boundary::Format,
@@ -2309,9 +2657,72 @@ impl Vm {
                     ),
                 )
             })?;
-            let instrs = crate::expr::decode(payload)
+            let mut instrs = crate::expr::decode(strict)
                 .ok()
                 .map(Rc::<[crate::expr::RawInstr]>::from);
+            let mut extended: Option<Vec<u8>> = None;
+            if record_delimited {
+                // 只在“窗口首记录就是字符串”时走自定界重解:过期长度/被截短
+                // 的字符串参数都是这种形态;跳转槽等非表达式窗口保持原样,
+                // 避免把目标组号当载荷去补读。
+                let retry = strict.first() == Some(&0x4d)
+                    && match &instrs {
+                        Some(_) => crate::expr::window_literal_unclosed(strict, window_codec),
+                        None => true,
+                    };
+                if retry {
+                    if let Some((window, tail)) = script.window_payload_with_tail(rec) {
+                        if let Some((records, new_len)) =
+                            crate::expr::decode_self_delimited(window, tail, window_codec)
+                        {
+                            if new_len > window.len() {
+                                let start = rec.offset as usize;
+                                if let Some(bytes) = script.pool().get(start..start + new_len) {
+                                    extended = Some(bytes.to_vec());
+                                    stale_windows.push((rec.kind, rec.length, new_len as u32));
+                                }
+                            }
+                            instrs = Some(Rc::<[crate::expr::RawInstr]>::from(records));
+                        }
+                    }
+                }
+            }
+            let mut payload: &[u8] = extended.as_deref().unwrap_or(strict);
+            // 文本常量(按钮/菜单/选项标签):按 (sid,pc,window,segment)
+            // 在**命令缓存首次构建**时重写;之后所有求值都用译文。
+            let mut rewritten_payload: Option<Vec<u8>> = None;
+            if let Some(entries) = literal_entries
+                .iter()
+                .find(|(window, _)| usize::from(*window) == window_index)
+                .map(|(_, entries)| entries)
+            {
+                let replacements: Vec<yu_format::literal::Replacement<'_>> = entries
+                    .iter()
+                    .map(|entry| yu_format::literal::Replacement {
+                        segment: entry.segment,
+                        bytes: &entry.bytes,
+                    })
+                    .collect();
+                match yu_format::literal::rewrite_payload(window_codec, payload, &replacements) {
+                    Ok(result) => {
+                        literal_applied += result.applied;
+                        literal_missing += result.missing;
+                        if let Some(bytes) = result.payload {
+                            instrs = crate::expr::decode(&bytes)
+                                .ok()
+                                .map(Rc::<[crate::expr::RawInstr]>::from);
+                            rewritten_payload = Some(bytes);
+                        }
+                    }
+                    Err(error) => literal_errors.push(format!(
+                        "s{} pc{} 窗口 {window_index} 翻译常量重写失败: {error}(保留原文)",
+                        st.script_id, st.pc
+                    )),
+                }
+            }
+            if let Some(bytes) = rewritten_payload.as_deref() {
+                payload = bytes;
+            }
             let const_value = instrs.as_deref().and_then(crate::expr::const_value_instrs);
             let lvalue_plan = instrs.as_deref().and_then(crate::expr::lvalue_plan);
             let simple = instrs.as_deref().and_then(crate::expr::simple_expr);
@@ -2338,6 +2749,33 @@ impl Vm {
         // `VARACT` 的参数名计划:站点级静态事实,执行期不再逐次扫描参数名。
         cmd.varact_plan = (name == "VARACT")
             .then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
+        if literal_applied > 0 || literal_missing > 0 {
+            if let Some(table) = self.translation.as_mut() {
+                table.note_literal_rewrite(literal_applied, literal_missing);
+            }
+        }
+        for error in literal_errors {
+            self.report(diag::verbose(
+                code::rt::SCRIPT_ERROR,
+                Boundary::Script,
+                error,
+            ));
+        }
+        for (kind, declared, actual) in stale_windows {
+            let key = (st.script_id, st.pc, u16::from(kind));
+            if self.window_payload_reported.insert(key) {
+                self.report(diag::verbose(
+                    code::rt::WINDOW_LENGTH_STALE,
+                    Boundary::Format,
+                    format!(
+                        "s{} pc={}:窗口参数 {kind} 的 length={declared} 小于记录自定界 \
+                         {actual} 字节;已按界定符补读(v555;汉化/重打包遗留元数据,\
+                         见 DIV-RT-068)",
+                        st.script_id, st.pc
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -3015,6 +3453,9 @@ impl TaskExecutor for Vm {
     /// 自动模式当前显示段是否已推进到缓冲末尾(`FUN_004046fc` 收尾判据
     /// `0x404818`:游标 >= 标志总数)。停在 `'C'` 时返回 false,等点击。
     fn text_reveal_complete(&self) -> bool {
+        if let Some(v) = self.other_text_reveal_complete() {
+            return v;
+        }
         self.text.line_complete()
     }
 
@@ -3068,6 +3509,10 @@ impl Vm {
         }
         let profile_started = sample.then(Instant::now);
         let out = self.dispatch(st, task, &cmd);
+        // v555 独立运行面的 `_STR`/`_INT` 读路径只有 `&Vm`,读侧把
+        // 未声明/错型/非字符串系统变量等静默回退先入队;命令结束后
+        // 统一带 script/pc 发出(否则这些差异完全没有痕迹)。
+        self.drain_other_read_diags();
         if let Some(started) = profile_started {
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             if let Some(slot) = self.prof_ns.get_mut(opcode) {
@@ -3158,6 +3603,115 @@ fn build_param_plans(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeadRangeStyle {
+    None,
+    Cp932,
+    Gbk,
+}
+
+/// 扫描一个已编译脚本,判断剧本词法器里的前导字节范围常量。
+///
+/// CP932 形态:`129..159 || 224..252`;GBK 形态:`129..198 || 201..252`。
+/// 只在**同一脚本**内同时出现 `VARINFO[SJISCODE]` 与四个范围常量才判定,
+/// 避免普通脚本里的数值误命中。
+fn script_lead_range_style(
+    script: &crate::tables::ScriptFile,
+    yscm: &crate::tables::YscmTable,
+) -> LeadRangeStyle {
+    let mut nums = Vec::new();
+    let mut has_sjis = false;
+    for pc in 0..script.group_count() {
+        if let Some(group) = script.group(pc) {
+            if let Some(cmd) = yscm.command(group.opcode) {
+                if cmd.name == "VARINFO" {
+                    for w in script.group_windows(pc) {
+                        if cmd
+                            .params
+                            .get(w.kind as usize)
+                            .is_some_and(|p| p.name == "SJISCODE")
+                        {
+                            has_sjis = true;
+                        }
+                    }
+                }
+            }
+        }
+        for w in script.group_windows(pc) {
+            let Some(payload) = script.window_payload(w) else {
+                continue;
+            };
+            let Ok(instrs) = crate::expr::decode(payload) else {
+                continue;
+            };
+            for ins in &instrs {
+                if let Some(n) = int_immediate(ins) {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+    if !has_sjis {
+        return LeadRangeStyle::None;
+    }
+    lead_range_style_from_numbers(nums)
+}
+
+fn lead_range_style_from_numbers<I: IntoIterator<Item = i64>>(nums: I) -> LeadRangeStyle {
+    let mut n129 = false;
+    let mut n159 = false;
+    let mut n198 = false;
+    let mut n201 = false;
+    let mut n224 = false;
+    let mut n252 = false;
+    for n in nums {
+        match n {
+            129 => n129 = true,
+            159 => n159 = true,
+            198 => n198 = true,
+            201 => n201 = true,
+            224 => n224 = true,
+            252 => n252 = true,
+            _ => {}
+        }
+    }
+    let cp932 = n129 && n252 && n159 && n224;
+    let gbk = n129 && n252 && n198 && n201;
+    match (cp932, gbk) {
+        (true, false) => LeadRangeStyle::Cp932,
+        (false, true) => LeadRangeStyle::Gbk,
+        // 两种范围同时出现 ⇒ 词法器形态不明,不猜。
+        _ => LeadRangeStyle::None,
+    }
+}
+
+fn int_immediate(ins: &crate::expr::RawInstr) -> Option<i64> {
+    match (ins.op, ins.payload.len()) {
+        (0x42, 1) => Some(i64::from(ins.payload[0] as i8)),
+        (0x57, 2) => Some(i64::from(i16::from_le_bytes([
+            ins.payload[0],
+            ins.payload[1],
+        ]))),
+        (0x49, 4) => Some(i64::from(i32::from_le_bytes([
+            ins.payload[0],
+            ins.payload[1],
+            ins.payload[2],
+            ins.payload[3],
+        ]))),
+        (0x4c, 8) => Some(i64::from_le_bytes([
+            ins.payload[0],
+            ins.payload[1],
+            ins.payload[2],
+            ins.payload[3],
+            ins.payload[4],
+            ins.payload[5],
+            ins.payload[6],
+            ins.payload[7],
+        ])),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3179,5 +3733,47 @@ mod tests {
             (1_050..1_500).contains(&now),
             "锚点应把 50ms 墙钟加到 base_ms 上,实际 {now}"
         );
+    }
+
+    #[test]
+    fn lead_range_style_distinguishes_cp932_and_gbk_lexers() {
+        assert_eq!(
+            lead_range_style_from_numbers([129, 159, 224, 252, 7, 256]),
+            LeadRangeStyle::Cp932
+        );
+        assert_eq!(
+            lead_range_style_from_numbers([129, 198, 201, 252, 7, 256]),
+            LeadRangeStyle::Gbk
+        );
+        assert_eq!(
+            lead_range_style_from_numbers([129, 159, 198, 201, 224, 252]),
+            LeadRangeStyle::None,
+            "两套范围同时出现 = 词法器形态不明,不启用补丁兼容"
+        );
+        assert_eq!(
+            lead_range_style_from_numbers([129, 252, 159]),
+            LeadRangeStyle::None
+        );
+    }
+
+    #[test]
+    fn int_immediate_decodes_all_integer_widths() {
+        let ins = |op, payload: Vec<u8>| crate::expr::RawInstr {
+            offset: 0,
+            op,
+            payload,
+        };
+        assert_eq!(int_immediate(&ins(0x42, vec![0x7f])), Some(127));
+        assert_eq!(int_immediate(&ins(0x42, vec![0xff])), Some(-1));
+        assert_eq!(int_immediate(&ins(0x57, vec![0x81, 0x00])), Some(129));
+        assert_eq!(
+            int_immediate(&ins(0x57, vec![0xc6, 0x00])),
+            Some(198)
+        );
+        assert_eq!(
+            int_immediate(&ins(0x49, vec![0xfc, 0x00, 0x00, 0x00])),
+            Some(252)
+        );
+        assert_eq!(int_immediate(&ins(0x4d, vec![0x22])), None);
     }
 }

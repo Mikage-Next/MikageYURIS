@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="yuris-kernel" width="112">
+
 <h1>yuris-kernel</h1>
 
 <p><b>YU-RIS 兼容运行时</b><br>
@@ -40,10 +42,11 @@
 - **多版本覆盖** —— 官方系列 BETA 2 / BETA 3 / BETA 4：
   BETA 4 主线（0.450–0.495），BETA 3（0.276–0.292）/ BETA 2（0.255）适配中；
   官方商业 5xx 分支（v500 封包 / v555 七表）适配中；27 张 0.255–0.495
-  系统变量 ABI 表已入册，另有 v555 1000 槽实测表（在 `v555-support` 分支）。
+  系统变量 ABI 表已入册，另有 v555 1000 槽实测表（`docs/formats/v555-*`）。
 - **双渲染后端** —— `soft`（CPU，确定性参考）与 `wgpu`（GPU，桌面 / Android 主路径）。
 - **多宿主** —— Windows 桌面、headless / 本地服务、浏览器呈现（调试）、Android。
 - **汉化与存档** —— `original` / `gbk` / `big5` / `tunnel` 四条文本路线；
+  `translate.json` 运行时替换角色/选项/UI/正文（CP932 自动扩隧道）；
   `.sd` 存档与桌面字节一致。
 - **可观测** —— `yu-trace` 录制 / 回放 / diff，用于和官方引擎逐帧对拍。
 
@@ -58,9 +61,45 @@
 | BETA 2 | 适配中     | 0.255（0.55）：539 系统变量表已入册；YSTB V2 缺真实样本                                                                                                          |
 | BETA 3 | 适配中     | 0.276 样本；0.292（0.92）：91 命令 / 482 系统变量                                                                                                                |
 | BETA 4 | 可用（主线） | 0.450–0.495：0.466 / 0.479 / 0.495：100 / 104 / 119 命令，513 / 526 / 548 系统变量；0.450 / 0.460 / 0.470 / 0.480 / 0.490 抽样实机通过，0.481 / 0.486 / 0.494 / 0.495 实机验收 |
-| 5xx    | 适配中（v555） | 官方商业分支：v500 封包可读；v555 七表/剧本链已实测；已落地 `TEXT[FILE]`、`PRODUCT`、`SAVE/LOAD[MEM]`、`_DROPFILE*`、`VARINFO`；剩余 P0 标题画面（`_STR`/按钮纹理/SPL/背景 CG） |
+| 5xx    | 适配中（v555） | 官方商业分支：v500 封包可读；v555 七表/剧本链已实测；已落地 `TEXT[FILE]`、`PRODUCT`、`SAVE/LOAD[MEM]`、`_DROPFILE*`、`VARINFO`；标题画面（注意页 / build 动画 / 完整菜单 / 按钮状态机）已打通 |
 
 0.450–0.493 各版本的 ABI 表已全部入册（27 张，覆盖 0.255–0.495）。
+
+### 文件格式与封包
+
+| 类别 | 形态 / 扩展名 | 状态 |
+| --- | --- | --- |
+| 封包 | `.ypf`（0.255–0.495：LenEncNot 索引、逐字节取反名、zlib 条目；0.495 名字键 0xFF + MurmurHash2 索引） | 读 |
+| | `.ypf`（0.500 商业族：Meta22 布局、明文 zlib、xxh32 载荷校验） | 读 |
+| | 旧 NulXor 方言（NUL 结尾名 + XOR 名）：无真实样本，遇到即显式拒绝 | 未实现（显式拒绝） |
+| | 散盘 `data/` 目录（工程形态） | 读 |
+| | `pac/*.ypf` 按名挂载 + `update1..9.ypf` 依次叠加；伪装成 `.ypf` 的 MPEG-PS 按魔数跳过 | 读 |
+| 表 / 脚本 | `ysbin/ysc.ybn`（YSCM 命令表，0.255–0.555） | 读 / 执行 |
+| | `ysbin/ysl.ybn`（YSLB 全局标签）、`ysbin/ysv.ybn`（YSVR 变量表）、`ysbin/yst_list.ybn`（YSTL 脚本清单） | 读 |
+| | `ysbin/yse.ybn`（YSER 错误名表）、`ysbin/yst.ybn`（YSTD 变量槽）、`ysbin/yscfg.ybn`（YSCF 分辨率/扩展名优先序/标题，四种头部布局） | 读 |
+| | `ysbin/yst%05d.ybn`（YSTB 编译脚本；V5 执行，V2 待真实样本） | 执行 |
+| | `scenario/*.txt`（5xx 剧本 DSL：`#标签`、`\命令`、宏；`sc_cn_/sc_tw_scenario/` 原生多语言变体） | 词法 / 执行 |
+| 图像 | PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF | 解码 |
+| | YCG 容器（`.ycg`，或 4.7x/4.8x 包内伪装成 `.png` 的 `YCG\0`）：method 0 裸 BGRA / method 1 两段 zlib，输出 BGRA→RGBA | 解码 |
+| | `.ydg`（0.500 容器；QOI/WebP 行瓦片，拼回整图） | 解码 |
+| | `.psb`（0.495 图像码 5） | 识别，无解码器（显式 `asset.unsupported`） |
+| 音频 | WAV PCM / ACM WAVE（非 PCM tag 走系统 ACM） | 解码 |
+| | OGG Vorbis / OGG Opus（0.500） | 解码 |
+| 影片 | MPEG-1 program stream（`.mpg` / 伪装成 `.ypf` 的 MPEG-PS）、YMV（YSMV 双平面帧序列） | 播放 |
+| 存档 / 配置 | `.sd`（YSSD；0x138/0x1E0/0x1E1 布局、DNO=1024、500 槽内存包） | 读写 |
+| | `yssfs.dat`（存档路径设置，128 字节定长记录，`_SAVE_PATH_TYPE` @ +0x54） | 读 |
+
+### 文本与字体
+
+| 项 | 实现 |
+| --- | --- |
+| 字体来源 | 0.495 及更早走系统字体：启动时按官方回退表 `ＭＳ ゴシック` → `標準ゴシック` → `ＭＳ Ｐゴシック` → `ＭＳ 明朝` → `標準明朝` 枚举（参考工程 `data.ypf` 1,407 条中没有字体文件）；v555 官方中文等版本改用预制字形页，见下一行 |
+| TTF / OTF / TTC 栅格 | sfnt 解析（含 TTC face 索引）→ swash 轮廓栅格为 8-bit coverage，对齐官方 GDI `CreateFontIndirectA` + `TextOutA` 路径；`SX/SY` 0–256 px、灰度/二值抗锯齿、合成粗体、颜色/渐变；旋转/描边/阴影仅在 `Reference` 策略下启用 |
+| 位图字形（v555 官方中文/多语言） | 正文用预制字形页：`cgsys_cn/font/font_c20/fnt_s20_nNN` → `CGACT[COPY2]` 按 30 px 字格抠格（X/X2、Y/Y2 含端点，纹理 31×31）→ `MEIDO` 着色 → `MERGE2` 盖到正文/人名层；内核逐轮重新抠格并降级为持久文本图像，避免跨帧外字链丢失（8b58feb，`<v555-4>` 取证） |
+| 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
+| 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
+| 缺字回退 | 翻译模式自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
+
 
 ### 5xx / v555 现状
 
@@ -71,10 +110,18 @@
   `sc_tw_scenario/`（繁中）三份变体，由 `config.sd` 里的语言号选择；
   实测编码分别为 CP932 / GBK / Big5。当前内核对多语言仍依赖全局 `--patch gbk`，
   正在按语言变体收口（优化计划 O5）。
-- **仍缺**：P0-1 `_STR`、P0-2 按钮纹理状态机、P0-3 SPL 过渡、P0-4 背景 CG；
-  `MEM=99999`、`PRODUCT` 其它 COM、正文逐字对拍。
-- **文档**：v555 普查/差距/ABI 与多语言调研在 `v555-support` 分支的
-  `docs/formats/v555-commercial.md`、`v555-gap-2026-11-19.md`，待合并。
+- **标题与演出（2026-11-24 补）**：`注意` 警示页 → 标题 build 动画 → 完整
+  菜单链路已打通；`FILEINFO[CGFILE]` 按 0.500 扩展名表探测
+  `_off/_over/_on/_onover/_na`，按钮 hover/点击生效；`.ydg`/QOI 背景与
+  按钮图、`.opus` BGM/语音均可解码。
+- **仍缺**：`type2/` 皮肤目录选择规则、`PRODUCT` 其它 COM、正文逐字对拍、
+  内存包槽的 Snappy 分支。
+- **已落地（2026-11-23 补）**：`SAVE[MEM=99999]` 的 0..499 内存槽打包、
+  `LOAD[DNO=1024]` 读取、`SAVE[FILE]` 写回 DNO=1024、`TEXT[FILE]` 行内翻译、
+  `WORD`/选项/按钮 `translate.json` 运行时替换。
+- **文档**：v555 普查/差距/ABI 与多语言调研在
+  `docs/formats/v555-commercial.md`、`v555-gap-2026-11-19.md` 与其他
+  `docs/formats/v555-*`。
 
 ### 宿主平台
 
@@ -93,6 +140,11 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 0.481 · 标题画面 | 0.481 · 对话 | 0.494 · 对话 |
 | :---: | :---: | :---: |
 | [![0.481 标题画面](docs/assets/case/1_t.png)](docs/assets/case/1_t.png) | [![0.481 对话](docs/assets/case/1_d.png)](docs/assets/case/1_d.png) | [![0.494 对话](docs/assets/case/2_d.png)](docs/assets/case/2_d.png) |
+| **0.555 · 对话** | **0.555 · 官方中文** | **0.474 · 标题画面** |
+| [![0.555 对话](docs/assets/case/3_d.png)](docs/assets/case/3_d.png) | [![0.555 官方中文](docs/assets/case/4_d.png)](docs/assets/case/4_d.png) | [![0.474 标题画面](docs/assets/case/5_t.png)](docs/assets/case/5_t.png) |
+| **0.466 · 对话** | **0.500 · 标题画面** | **0.500 · 对话** |
+| [![0.466 对话](docs/assets/case/6_d.png)](docs/assets/case/6_d.png) | [![0.500 标题画面](docs/assets/case/7_t.png)](docs/assets/case/7_t.png) | [![0.500 对话](docs/assets/case/8_d.png)](docs/assets/case/8_d.png) |
+
 
 ## 下载
 
@@ -156,6 +208,11 @@ target/release/yu-cli dev "<project>" --backend wgpu --port 4173
 # 用例
 target/release/yu-cli case "<project>" --all
 
+# 导出文本 / 角色表(翻译与运行时文本 hook 的输入;UTF-8 CSV,不跑引擎)
+target/release/yu-cli export "<project>" [out-dir] --text-codec auto
+# 翻译模板:只出 translate.json(角色 + 选项 + UI 字面量 + 正文,带空译文槽)
+target/release/yu-cli export "<project>" [out-dir] --format translate-json
+
 # 汉化
 target/release/yu-cli run "<project>" --mode desktop --patch gbk
 target/release/yu-cli run "<project>" --mode desktop --patch big5
@@ -166,18 +223,78 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
   --script-key 0x1A2B3C4D --save-codec snappy
 ```
 
+## 自有翻译流程
+
+```mermaid
+flowchart LR
+    A[YU-RIS 工程] -->|yu-cli export| B[translate.json]
+    B -->|characters / choices / literals / text| C[AI 或人工翻译]
+    C -->|validate_translate.py| D{0 errors?}
+    D -- 否 --> C
+    D -- 是 --> E[yu-cli run --translate]
+    E --> F[运行时替换]
+```
+
+### 简单教程
+
+1. **导出模板**
+
+   ```bash
+   yu-cli export "<project>" "<out>" --format translate-json
+   ```
+
+   只生成一个 `<out>/translate.json`，含角色、选项、UI 字面量和正文；文件外文本不会修改。
+
+2. **先翻角色，再翻选项/UI，最后翻正文**
+
+   - `characters`：角色名，保证全篇统一；
+   - `choices`：选项文字；
+   - `literals`：按钮/菜单/对话框/提示；只填显示类，`context` 为 `CG`、`CGACT`、`es.SP.*`、`es.BT.KEY.SET`、`ES.SEL.GO` 等内部 ID 留空；
+   - `text`：正文台词与外部剧本。
+
+3. **校验**
+
+   ```bash
+   python .agents/skills/yuris-translation/scripts/validate_translate.py "<out>/translate.json"
+   ```
+
+   有 ERROR 先修；WARN 逐条判断。UI 全角标签不要混半角 `E-mote`/数字/空格，否则按钮会偏离中心。
+
+4. **运行时启动**
+
+   ```bash
+   # headless / 桌面
+   yu-cli run "<project>" --translate "<out>/translate.json"
+   yu-cli run "<project>" --mode desktop --translate "<out>/translate.json"
+   ```
+
+   翻译模式自动打开字体缺字回退；中文显示不全时再显式指定 CJK 字体，例如
+   `--font path/to/simsun.ttc --font-lock`。
+
+5. **预渲染图片按钮**
+
+   底部系统栏（`セーブ/ロード/...`）等按钮的文字烘焙在图片里，文本替换改不了，
+   需要替换 UI 素材或改按钮绘制；这是当前文本 hook 的边界。
+
+翻译规则（角色统一、说话人前缀、控制符、全角宽度、codec）见
+[`docs/translation-workflow.md`](docs/translation-workflow.md) 与
+[`SKILL.md`](.agents/skills/yuris-translation/SKILL.md)。
+
 ## 文本编码
 
 `--patch` 选汉化路线；桌面、serve、Android 配置界面用同一份取值。
 
-| 汉化类型  | 取值                        | 说明                                                                          |
-| --------- | --------------------------- | ----------------------------------------------------------------------------- |
-| 原版日文  | `original`（`cp932`）       | 未汉化的原版                                                                  |
-| 简体汉化  | `gbk`（`cp936` / `gb2312`） | 汉化补丁；译文放在散盘 `ysbin/`，靠「散盘先于封包」的读链生效                 |
-| 繁体汉化  | `big5`（`cp950`）           | 同上，港台旧作与繁中补丁                                                      |
-| SJIS 隧道 | `tunnel`（`sjis_ext`）      | 不动原编码、追加码点表的补丁；需游戏根有 `sjis_ext.bin`                       |
-| 自动      | `auto`（缺省）              | 按 `codecs.json` → `sjis_ext.bin` → 工具签名识别；不认补丁名                  |
-| 不支持    | —                           | exe / DLL 注入类补丁（如 `setdll` 挂 `MyDll.dll` 换字体）：不改程序，故不适用 |
+| 汉化类型  | 取值（含别名）                        | 说明                                                                          |
+| --------- | ------------------------------------- | ----------------------------------------------------------------------------- |
+| 原版日文  | `original`（`off` / `none` / `cp932` / `sjis` / `shift_jis`） | 未汉化的原版                                                                  |
+| 简体汉化  | `gbk`（`cp936` / `gb2312`）           | 汉化补丁；译文放在散盘 `ysbin/`，靠「散盘先于封包」的读链生效                 |
+| 繁体汉化  | `big5`（`cp950` / `big-5`）           | 同上，港台旧作与繁中补丁                                                      |
+| SJIS 隧道 | `tunnel`（`sjis_ext`）                | 不动原编码、追加码点表的补丁；需游戏根有 `sjis_ext.bin`                       |
+| 自动      | `auto`（缺省）                        | 按 `codecs.json` → `sjis_ext.bin` → 工具签名识别；不认补丁名                  |
+| 运行时翻译 | `--translate` + `translate.json`（CP932 自动扩隧道） | 只替换文件内条目，不写回数据；目标 codec 跟随当前 `--patch` |
+| 补丁字体  | `hook.ini` + ttf（自动检测）          | CP932 载体字重映射；启动时强制注入全部 `FONT` 请求                            |
+| v555 原生多语言 | `config.sd` 语言号 → `scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/` | CP932 / GBK / Big5；不是 `--patch` 汉化路线 |
+| 不支持    | —                                     | exe / DLL 注入类补丁（如 `setdll` 挂 `MyDll.dll` 换字体）：不改程序，故不适用 |
 
 > v555 原生多语言不是 `--patch` 汉化路线：`scenario/`、`sc_cn_scenario/`、
 > `sc_tw_scenario/` 三份变体由 `config.sd` 的语言号选择，codec 分别为
@@ -211,8 +328,10 @@ flowchart TD
     PROJ["工程根<br/>发行版:*.ypf + pac/*.ypf<br/>开发工程:data/"]
     UPD["update1..9.ypf<br/>叠加挂载"]
     PATCH["文本编码<br/>original / gbk / big5 / tunnel"]
+    TRJ["translate.json<br/>characters · choices · literals · text"]
+    TRANS["yu-engine::translation<br/>JSON → 目标编码 / SJIS 隧道扩展"]
     VFS["yu-vfs<br/>DirSource / YpfSource / Mount"]
-    FMT["yu-format<br/>ysc · ysl · ysv · yst_list · yst%05d · yscfg"]
+    FMT["yu-format<br/>ysc · ysl · ysv · yst_list · yst%05d · yscfg<br/>scenario · literal 重写器"]
     RT["yu-rt<br/>TableSet → Vm::boot_with_aux<br/>任务 / 命令 / 表达式 / 变量域"]
     GFX["yu-gfx<br/>GfxHost → GfxState"]
     SND["yu-sound<br/>SoundHost"]
@@ -230,6 +349,10 @@ flowchart TD
     PROJ --> VFS
     UPD --> VFS
     PATCH -.-> FMT
+    PATCH -.-> TRANS
+    TRJ --> TRANS
+    TRANS -->|"TranslationTable"| RT
+    TRANS -.->|"DisplayConfig.tunnel"| CORE
     VFS --> FMT --> RT
     RT -->|"命令时刻同步"| GFX
     RT -->|"命令时刻同步"| SND
@@ -244,14 +367,19 @@ flowchart TD
     WGPU --> SURF
     SURF --> HOST
     ENG -.->|"boot 装配"| RT
+    ENG -.->|"boot 前装载"| TRANS
     ENG -.->|"tick / render"| CF
     TRACE -.-> VFS
     TRACE -.-> RT
     TRACE -.-> CF
 ```
 
-启动顺序：`Project` 发现数据入口 → `Vm::boot_with_aux` 装载表与入口 →
+启动顺序：`Project` 发现数据入口 → 若给 `--translate`，先用
+`yu-engine::translation` 编码并扩展隧道 → `Vm::boot_with_aux` 装载表与入口 →
 `GfxState::from_tables` → 把 `GfxHost` / `SoundHost` / `SaveHost` 装进 VM。
+翻译命中发生在 VM 入口：`op_word` 按 `(script_id, pc)`、v555 `TEXT[FILE]`
+写 LET 前按 `(file, line, seq)`、`GOSUB` 按 `(script_id, pc, arg)`、命令缓存
+按 `(script_id, pc, window, segment)` 重写 `M` 常量；未给条目保持原文。
 每帧 `Vm::tick_at` 执行任务，域宿主在命令时刻同步更新；`GfxState::frame()`
 产出 `CompositorFrame`，后端合成 RGBA8。
 
@@ -261,14 +389,14 @@ flowchart TD
 | ------------------------------------------------- | ---------------------------------- |
 | `crates/yu-log`                                   | 诊断与日志；所有 crate 的错误出口  |
 | `crates/yu-vfs`                                   | 数据源、YPF、挂载                  |
-| `crates/yu-format`                                | ybn、YSSD、YMV、CP932/GBK/Big5     |
+| `crates/yu-format`                                | ybn、YSSD、YMV、CP932/GBK/Big5、剧本/字面量重写 |
 | `crates/yu-rt`                                    | VM、任务、命令分派、变量域、ABI 表 |
 | `crates/yu-gfx`                                   | 渲染语义与 `CompositorFrame`       |
 | `crates/yu-sound` / `crates/yu-save`              | 声音 / 存档宿主                    |
 | `crates/yu-font`                                  | 字体发现与字形栅格                 |
 | `crates/yu-render/core`                           | 两后端共享契约                     |
 | `crates/yu-render/soft` / `crates/yu-render/wgpu` | CPU 参考 / GPU 主后端              |
-| `crates/yu-engine`                                | boot / tick / render 装配          |
+| `crates/yu-engine`                                | boot / tick / render 装配、translate.json 装载 |
 | `crates/yu-cli`                                   | CLI、服务、HMR、用例               |
 | `crates/yu-platform/*`                            | 桌面、Android、浏览器呈现、输入    |
 | `crates/yu-trace`                                 | 录制 / 回放 / diff                 |
@@ -291,16 +419,26 @@ cargo test --workspace
 - 渲染：多部件层几何语义；`CGINFO[SX/SY]` 已覆盖已注入资产与 `COPY/COPY2`
   切片，未注入资产仍缺；`COLOR` 等字段、缺失目标的非 EXIST 字段未收口；
   半像素 / quad 相位与过渡覆盖度待官方截图定论。
-- 文本：官方两层模型（待显示缓冲 + 已提交表面）、`C/R/P/E`、宽度折行/禁则、
-  逐字符样式、`TEXTINFO[CX/CY]` 已按 REA 落地；残余：GDI 字迹/基线未与官方
-  截图定论（DIV-GFX-056）、文字与图像加工的命令序（DIV-GFX-076）。
+- 文本/翻译：`WORD`、v555 `TEXT[FILE]`、角色/选项、命令缓存 `M` 常量已接
+  `translate.json`；残余：UI 图片按钮（底部系统栏）需素材替换、0.500 外置
+  `TEXT[FILE]` 语义未启用、literals 的显示/ID 分类仍是 `context` 规则、
+  多语言变体只有一套目标 codec（运行时切换未接）。正文排版残余：GDI
+  字迹/基线（DIV-GFX-056）、文字与图像加工命令序（DIV-GFX-076）。
 - 字体：游戏自带「設定→フォント」已接全量目录（宿主默认字体第一 + 本机
   系统字体），游戏内切换即时生效；`--font` 改为默认字体语义，`--font-lock`
-  保留旧强制行为。残余：逐字形缺字回退、游戏硬编码默认标签（DIV-FONT-012）。
+  保留旧强制行为；翻译模式自动打开缺字回退。残余：默认模式仍不逐字形回退、
+  游戏硬编码默认标签（DIV-FONT-012）；位图字体（`.fnt/.fon`）参考工程无
+  样本，保持显式不支持。
 - 格式：YSTB V2 缺样本；YPF 旧 NUL-XOR 方言无样本，显式拒绝。
-- 运行时：`CSVINFO` 未取证；`VAR`、`SAVEINFO` 已按官方 no-op 对齐。
-- 存档：`FILEACT` 图层导出未闭环；`FILEACT[EXEC]` 拒绝执行（宿主安全策略）。
-- 宿主：`REGINFO` 桌面已接（Windows 注册表）；Linux / macOS 桌面与真 wasm
+- 运行时：`CSVINFO` 未取证；`VAR`、`SAVEINFO` 已按官方 no-op 对齐；
+  `_STR`、v555 按钮纹理/SPL/背景 CG 仍为 P0。
+- 存档：`SAVE[MEM=99999]`、`LOAD[DNO=1024]` 与 `SAVE[FILE]` 的 1024
+  写回已落地（DIV-RT-056/075/078）；带 `MEM` 的表（0.481/0.494/0.500/
+  0.555）按 500 槽内存包读取，1024 不是保留号，同窗口重复预约 DNO
+  报诊断；0.495 SDK 无 `MEM`，1024 仍是普通块。`FILEACT` 图层导出
+  未闭环、`FILEACT[EXEC]` 拒绝执行（宿主安全策略）。
+- 宿主：`REGINFO` 桌面已接（Windows 注册表）；Android 已接
+  `translate.json`/`nativeStatus` 统计；Linux / macOS 桌面与真 wasm
   （内存数据源 + 浏览器存档）未验证。
 - 影片：MPEG-1 program stream 可播（视频 + MP2 音频）；MPEG-2 / AVI / FLASH
   等需新的媒体 / Flash 宿主；`MOVIE[PLAY=0]` 与音视频时钟漂移未对齐。

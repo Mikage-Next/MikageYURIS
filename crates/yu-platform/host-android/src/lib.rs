@@ -56,12 +56,14 @@ pub mod present;
 pub mod sound;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use yu_backend_wgpu::GpuBackend;
 use yu_engine::engine::{Backend, BlockCodec, Engine, EngineOptions};
-use yu_engine::host_ui::{self, HostDialog, HostDialogAnswer};
+use yu_engine::host_ui::{
+    self, HostAlertQueue, HostDialog, HostDialogAnswer, HostDialogSource, HOST_DIALOG_ID_BASE,
+};
 use yu_engine::project::Project;
 use yu_log::LogLevel;
 
@@ -97,6 +99,10 @@ struct Session {
     video: bool,
     /// 发布模式(状态串最小化)。
     quiet: bool,
+    /// 内核 panic 后冻结:现场已不可信,不再推进,保留最后一帧与错误对话框。
+    frozen: bool,
+    /// 已消费的内核诊断总数(状态串用;诊断本体已进宿主消息队列)。
+    diags_total: u64,
     /// 音频抓取:已启动时的目标样本数(诊断爆音)。
     audio_capture_target: usize,
     /// 抓取结果的落盘路径(数据目录下 debug/audio-capture.wav)。
@@ -170,7 +176,46 @@ static DIALOG_SNAPSHOT: Mutex<DialogSnapshot> = Mutex::new(DialogSnapshot::new()
 /// 线程在下一帧 `tick` 里把它交给引擎。
 static DIALOG_ANSWERS: Mutex<Vec<HostDialogAnswer>> = Mutex::new(Vec::new());
 
+/// 宿主消息队列(内核诊断/脚本错误/panic/启动失败)。
+///
+/// 与脚本 DIALOG 合并进同一份 [`DIALOG_SNAPSHOT`]:官方错误路径本身就是
+/// `MessageBoxA`,壳不该为错误另写一套上屏;`source=host` + 高位置 ID 让
+/// `answer_dialog` 能区分「回答脚本」与「确认宿主消息」。
+static ALERT_SNAPSHOT: Mutex<AlertSnapshot> = Mutex::new(AlertSnapshot::new());
+
+struct AlertSnapshot {
+    queue: HostAlertQueue,
+    /// 队列映射出的 DIALOG 视图(缓存;队列变化时重建)。
+    dialogs: Vec<HostDialog>,
+    /// 最新一条非模态提示(Recoverable 诊断;壳取走即空,不阻塞游戏)。
+    hint: Option<String>,
+}
+
+impl AlertSnapshot {
+    const fn new() -> Self {
+        Self {
+            queue: HostAlertQueue::new(),
+            dialogs: Vec::new(),
+            hint: None,
+        }
+    }
+}
+
+/// 当前线程最近一次 panic 的摘要(panic hook 写入,`catch_unwind` 读走)。
+struct PanicRecord {
+    message: String,
+    location: String,
+    backtrace: String,
+}
+
+thread_local! {
+    static LAST_PANIC: RefCell<Option<PanicRecord>> = const { RefCell::new(None) };
+}
+
 struct DialogSnapshot {
+    /// 内核脚本 DIALOG(不含宿主消息)。
+    script: Vec<HostDialog>,
+    /// 合并后的呈现列表(脚本在前,宿主消息在后)。
     dialogs: Vec<HostDialog>,
     json: String,
 }
@@ -178,9 +223,22 @@ struct DialogSnapshot {
 impl DialogSnapshot {
     const fn new() -> Self {
         Self {
+            script: Vec::new(),
             dialogs: Vec::new(),
             json: String::new(),
         }
+    }
+
+    /// 用当前 `script` + 给定宿主消息重建合并列表与 JSON。
+    fn merge(&mut self, host_dialogs: Vec<HostDialog>) {
+        let mut dialogs = self.script.clone();
+        dialogs.extend(host_dialogs);
+        self.dialogs = dialogs;
+        self.json = if self.dialogs.is_empty() {
+            String::new()
+        } else {
+            host_ui::dialogs_json(&self.dialogs)
+        };
     }
 }
 
@@ -192,22 +250,24 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 把会话里的待答 DIALOG 复制到线程安全快照(仅在集合变化时重建 JSON)。
+/// 把会话里的待答 DIALOG 与宿主消息合并进线程安全快照(仅在变化时重建)。
 fn refresh_dialog_snapshot(engine: &Engine) {
-    let pending = engine.pending_dialogs();
+    let script: Vec<HostDialog> = engine
+        .pending_dialogs()
+        .iter()
+        .map(HostDialog::from_request)
+        .collect();
+    // 先把宿主消息取出来再锁 DIALOG_SNAPSHOT:两条锁永不嵌套,避免
+    // UI 线程 answer_dialog 与本函数形成 ABBA。
+    let host_dialogs = { lock_or_recover(&ALERT_SNAPSHOT).dialogs.clone() };
+    let mut merged = script.clone();
+    merged.extend(host_dialogs.iter().cloned());
     let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
-    if pending.is_empty() && snapshot.dialogs.is_empty() {
+    if script == snapshot.script && merged == snapshot.dialogs {
         return;
     }
-    let dialogs: Vec<HostDialog> = pending.iter().map(HostDialog::from_request).collect();
-    if dialogs != snapshot.dialogs {
-        snapshot.json = if dialogs.is_empty() {
-            String::new()
-        } else {
-            host_ui::dialogs_json(&dialogs)
-        };
-        snapshot.dialogs = dialogs;
-    }
+    snapshot.script = script;
+    snapshot.merge(host_dialogs);
 }
 
 /// 清空快照与未应用的回答(会话启动/销毁时调用,避免旧会话的答案
@@ -215,10 +275,137 @@ fn refresh_dialog_snapshot(engine: &Engine) {
 fn clear_dialog_state() {
     {
         let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+        snapshot.script.clear();
         snapshot.dialogs.clear();
         snapshot.json.clear();
     }
     lock_or_recover(&DIALOG_ANSWERS).clear();
+}
+
+/// 清空宿主消息队列(会话启动/销毁时调用)。
+fn clear_alert_state() {
+    let mut alerts = lock_or_recover(&ALERT_SNAPSHOT);
+    alerts.queue.clear();
+    alerts.dialogs.clear();
+    alerts.hint = None;
+}
+
+/// 取走最新一条非模态提示(警告);空串 = 没有。
+///
+/// 与 `nativePendingDialogs()` 分开:警告不阻塞游戏,壳用 Toast 即可。
+pub fn take_hint() -> String {
+    lock_or_recover(&ALERT_SNAPSHOT)
+        .hint
+        .take()
+        .unwrap_or_default()
+}
+
+/// 入库一条宿主消息,并立即并入 DIALOG 快照。
+///
+/// 立即合并而不是等下一次 tick:启动失败时没有下一帧,但错误仍必须
+/// 能被壳读到。返回分配的宿主消息 ID(0 = 被去重/丢弃)。
+fn push_host_alert(push: impl FnOnce(&mut HostAlertQueue) -> u64) -> u64 {
+    let (id, host_dialogs) = {
+        let mut alerts = lock_or_recover(&ALERT_SNAPSHOT);
+        let id = push(&mut alerts.queue);
+        if id > 0 {
+            alerts.dialogs = alerts.queue.dialogs();
+        }
+        (id, alerts.dialogs.clone())
+    };
+    if id == 0 {
+        return 0;
+    }
+    let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+    snapshot.merge(host_dialogs);
+    id
+}
+
+/// 确认一条宿主消息并同步快照。
+fn dismiss_host_alert(id: u64) -> bool {
+    let (dismissed, host_dialogs) = {
+        let mut alerts = lock_or_recover(&ALERT_SNAPSHOT);
+        let dismissed = alerts.queue.dismiss_dialog(id);
+        if dismissed {
+            alerts.dialogs = alerts.queue.dialogs();
+        }
+        (dismissed, alerts.dialogs.clone())
+    };
+    if dismissed {
+        let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+        snapshot.merge(host_dialogs);
+    }
+    dismissed
+}
+
+/// 会话已失败/panic 时丢弃脚本 DIALOG:引擎不再推进,这些框永远无法
+/// 回答;保留它们会把真正的错误对话框堵在队列后面。宿主消息不受影响。
+fn drop_script_dialogs() {
+    let host_dialogs = { lock_or_recover(&ALERT_SNAPSHOT).dialogs.clone() };
+    let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+    snapshot.script.clear();
+    snapshot.merge(host_dialogs);
+}
+
+/// 把本帧内核诊断/脚本错误入库(去重与上限由队列负责)。
+fn record_engine_alerts(diags: &[yu_log::Diag], script_errors: &[String]) {
+    if diags.is_empty() && script_errors.is_empty() {
+        return;
+    }
+    let host_dialogs = {
+        let mut alerts = lock_or_recover(&ALERT_SNAPSHOT);
+        let mut changed = false;
+        for diag in diags {
+            if alerts.queue.ingest_diag(diag) > 0 {
+                changed = true;
+            }
+        }
+        // 警告只进非模态提示(壳 Toast),不参与 DIALOG 快照。
+        if let Some(hint) = alerts.queue.take_hint() {
+            alerts.hint = Some(hint);
+        }
+        for error in script_errors {
+            if alerts.queue.ingest_script_error(error) > 0 {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        alerts.dialogs = alerts.queue.dialogs();
+        alerts.dialogs.clone()
+    };
+    let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+    snapshot.merge(host_dialogs);
+}
+
+fn take_last_panic() -> PanicRecord {
+    LAST_PANIC.with(|slot| slot.borrow_mut().take()).unwrap_or_else(|| PanicRecord {
+        message: "内核 panic(没有捕获到消息)".to_string(),
+        location: "unknown".to_string(),
+        backtrace: String::new(),
+    })
+}
+
+/// 启动路径的 panic 边界:把 panic 变成一条可呈现的宿主消息 + `Err`,
+/// 而不是让 unwind 越过 JNI 边界直接 abort。
+fn guard_boot<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(_) => {
+            let record = take_last_panic();
+            push_host_alert(|queue| {
+                queue.push_panic(&record.message, &record.location, &record.backtrace)
+            });
+            log::error!(
+                target: "yu-host-android",
+                "[panic] 启动阶段: {} at {}",
+                record.message,
+                record.location
+            );
+            Err(format!("内核启动 panic: {}", record.message))
+        }
+    }
 }
 
 /// 当前待回答 DIALOG 的 JSON 契约;**空串 = 没有**。
@@ -236,6 +423,16 @@ pub fn pending_dialogs_json() -> String {
 /// 对话框打开。调用线程持有会话时立即应用,否则入队由渲染线程在下一
 /// 帧 `tick` 前应用。
 pub fn answer_dialog(id: u64, button: u8, text: Option<&str>) -> Result<(), String> {
+    // 宿主消息的确认必须先于快照查找:失败路径会 `nativeShutdown()` 清空
+    // 快照,但壳手里还握着 shutdown 前捕获的 JSON。按 ID 区间幂等关闭,
+    // 不能报“不存在/已回答”把用户卡在一个永远关不掉的对话框上。
+    if id >= HOST_DIALOG_ID_BASE {
+        if button != 1 {
+            return Err(format!("宿主 DIALOG#{id} 只有 OK 按钮(收到 {button})"));
+        }
+        let _ = dismiss_host_alert(id);
+        return Ok(());
+    }
     let dialog = {
         let snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
         snapshot
@@ -250,6 +447,15 @@ pub fn answer_dialog(id: u64, button: u8, text: Option<&str>) -> Result<(), Stri
         return Err(format!(
             "DIALOG#{id} 按钮序号 {button} 越界(合法 1..={count})"
         ));
+    }
+    // 宿主消息(错误/警告/panic)与脚本 DIALOG 共用呈现器,但没有 VM
+    // 写回:确认只关闭队列项,不能送进 `answer_host_dialog`。
+    if dialog.source == HostDialogSource::Host {
+        // 幂等:失败路径可能已经 shutdown 并清空队列,但壳手里还握着刚
+        // 捕获的 JSON。用户确认这条历史消息时按成功处理,不能把人卡在
+        // 一个永远关不掉的对话框上。
+        let _ = dismiss_host_alert(id);
+        return Ok(());
     }
     let input_text = if dialog.input {
         let text = text.ok_or_else(|| format!("DIALOG#{id} 是文本输入框,回答必须带文本"))?;
@@ -294,13 +500,13 @@ pub fn answer_dialog(id: u64, button: u8, text: Option<&str>) -> Result<(), Stri
 
     // 立即从快照移除:壳回答后不应再被下一次轮询弹一次。若引擎稍后
     // 拒绝这条回答(例如任务已不在),下一次 tick 的 refresh 会把它补回来。
+    {
+        let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
+        snapshot.script.retain(|dialog| dialog.id != id);
+    }
+    let host_dialogs = { lock_or_recover(&ALERT_SNAPSHOT).dialogs.clone() };
     let mut snapshot = lock_or_recover(&DIALOG_SNAPSHOT);
-    snapshot.dialogs.retain(|dialog| dialog.id != id);
-    snapshot.json = if snapshot.dialogs.is_empty() {
-        String::new()
-    } else {
-        host_ui::dialogs_json(&snapshot.dialogs)
-    };
+    snapshot.merge(host_dialogs);
     Ok(())
 }
 
@@ -427,6 +633,9 @@ pub struct RunConfig {
     ///
     /// 与 CLI `--patch` 同义;`auto` 才会读产物签名。
     pub patch: yu_engine::patch::PatchKind,
+    /// 运行时翻译文件(JSON 键 `translate`;`translate.json` 的绝对路径)。
+    /// 缺省 `None` = 不装载翻译。
+    pub translate: Option<PathBuf>,
     // ---- 声音 ----
     /// `@_OS_SOUND` 注入值。缺省 true(对拍口径)。
     pub os_sound: bool,
@@ -514,6 +723,7 @@ impl Default for RunConfig {
             force_font: None,
             font_bytes: Vec::new(),
             patch: yu_engine::patch::PatchKind::Auto,
+            translate: None,
             font_file: None,
             os_sound: true,
             audio_output: true,
@@ -544,7 +754,8 @@ impl RunConfig {
     ///
     /// 支持的键(全部可选):
     /// `data_root` `save_root` `entry` `debug_mode` `script_key` `font`
-    /// `font_file` `os_sound` `audio` `backend` `fps` `screen_color` `dx_mode`
+    /// `font_file` `patch` `translate` `os_sound` `audio` `backend` `fps`
+    /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
     /// `prefetch` `prefetch_mb` `prefetch_window` `asset_cache_mb`
     /// `asset_name_fallback` `bilinear_scale` `snapshot_defer`
@@ -603,6 +814,11 @@ impl RunConfig {
         }
         if let Some(v) = object.get("patch").and_then(|v| v.as_str()) {
             config.patch = yu_engine::patch::PatchKind::parse(v)?;
+        }
+        if let Some(v) = object.get("translate").and_then(|v| v.as_str()) {
+            if !v.trim().is_empty() {
+                config.translate = Some(PathBuf::from(v));
+            }
         }
         if let Some(v) = object.get("os_sound").and_then(|v| v.as_bool()) {
             config.os_sound = v;
@@ -795,7 +1011,10 @@ pub fn init_session_with_fonts(
     };
     // 老接口同样要应用 run-config.json(与 JSON 入口同一套键)。
     apply_run_config_file(&mut config);
-    let started = start_engine(config, path_overrides)?;
+    let started = guard_boot(|| start_engine(config, path_overrides)).map_err(|error| {
+        push_host_alert(|queue| queue.push_boot_error(&error));
+        error
+    })?;
     store_session(started)
 }
 
@@ -814,8 +1033,9 @@ fn store_session(started: StartedEngine) -> Result<String, String> {
     SUSPEND_REQUEST.store(false, std::sync::atomic::Ordering::Release);
     RESUME_REQUEST.store(false, std::sync::atomic::Ordering::Release);
     // 上一轮的 DIALOG 快照/未应用回答不能落到新会话(旧 id 在新会话里
-    // 没有意义)。
+    // 没有意义);宿主消息同理。
     clear_dialog_state();
+    clear_alert_state();
     // 新会话从「未挂起」开始:上一轮若在后台被销毁,音频闸门可能留在
     // paused 状态;不清掉的话新会话会静音到第一次 onResume。
     sound::set_output_paused(false);
@@ -835,6 +1055,8 @@ fn store_session(started: StartedEngine) -> Result<String, String> {
             vm_profile_frames: 0,
             video: started.render,
             quiet: started.quiet,
+            frozen: false,
+            diags_total: 0,
             audio_capture_target: capture,
             capture_path,
         });
@@ -955,10 +1177,43 @@ fn install_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
+            // 先抓现场,再写日志:日志出口自己也可能 panic(磁盘满等),
+            // 但 hook 里要保证记录不丢。
+            let record = PanicRecord {
+                message: panic_payload_message(info.payload()),
+                location: info
+                    .location()
+                    .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                backtrace: panic_backtrace_summary(),
+            };
+            LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(record));
             log::error!(target: "yu-host-android", "[panic] {info}");
             flush_logs();
         }));
     });
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+/// backtrace 只留前 16 行:对话框里够定位,完整栈仍由 logcat/jsonl 保留。
+fn panic_backtrace_summary() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    trace
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(16)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 初始化文件日志(JSONL):`log_file` 指向的文件 + 门槛。
@@ -1038,7 +1293,10 @@ pub fn start_session_json(json: &str) -> Result<String, String> {
         personal_path: Some(config.data_root.clone()),
         ..Default::default()
     };
-    let started = start_engine(config, path_overrides)?;
+    let started = guard_boot(|| start_engine(config, path_overrides)).map_err(|error| {
+        push_host_alert(|queue| queue.push_boot_error(&error));
+        error
+    })?;
     store_session(started)
 }
 
@@ -1060,6 +1318,7 @@ pub fn start_engine(
         mut font_bytes,
         font_file,
         patch,
+        translate,
         backend,
         gpu_backend,
         os_sound,
@@ -1205,6 +1464,7 @@ pub fn start_engine(
         font_bytes,
         font,
         patch: yu_engine::patch::PatchSelection::new(patch),
+        translate,
         // `@_TIME` 注入系统本地时间(存档菜单的现实日期)。以前这里缺省
         // `None` ⇒ Android 上恒 1970,与桌面出现脚本可见的行为分歧。
         local_time: yu_engine::host_clock::local_now(),
@@ -1348,6 +1608,7 @@ pub fn tick() -> i32 {
         if SHUTDOWN_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel) {
             log_line("yu-host-android", "shutdown requested from another thread");
             clear_dialog_state();
+            clear_alert_state();
             drop(slot.take());
             flush_logs();
             return TICK_HOST_SHUTDOWN;
@@ -1359,9 +1620,46 @@ pub fn tick() -> i32 {
         if apply_pending_lifecycle(session) {
             return 0;
         }
-        match session.engine.tick_realtime() {
+        if session.frozen {
+            set_error("会话已因内核 panic 冻结");
+            return -2;
+        }
+        // panic 边界:unwind 越过 `extern "system"` 是 UB/abort,必须在这里
+        // 拦住;捕获后把消息投进同一份 DIALOG 快照(错误上屏不再另走一套)。
+        let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.engine.tick_realtime()
+        }));
+        let tick_result = match tick_result {
+            Ok(result) => result,
+            Err(_) => {
+                let record = take_last_panic();
+                push_host_alert(|queue| {
+                    queue.push_panic(&record.message, &record.location, &record.backtrace)
+                });
+                drop_script_dialogs();
+                session.frozen = true;
+                log::error!(
+                    target: "yu-host-android",
+                    "[panic] tick 阶段: {} at {}",
+                    record.message,
+                    record.location
+                );
+                set_error(format!("内核 panic: {}", record.message));
+                return -2;
+            }
+        };
+        match tick_result {
             Ok(rendered) => {
                 session.ticks += 1;
+                // 内核诊断/脚本错误:本帧取走,升级成宿主消息后与脚本
+                // DIALOG 合并同一份快照。`take_diags` 在这里唯一消费,
+                // `status_text` 只读累计数,不再二次 drain。
+                let diags = session.engine.take_diags();
+                session.diags_total = session
+                    .diags_total
+                    .saturating_add(u64::try_from(diags.len()).unwrap_or(u64::MAX));
+                let script_errors = session.engine.script_errors();
+                record_engine_alerts(&diags, &script_errors);
                 // 快照必须在本帧结束后刷新:新挂起的 DIALOG 要让壳在
                 // `nativeTick` 返回后立刻看到。
                 refresh_dialog_snapshot(&session.engine);
@@ -1539,7 +1837,10 @@ pub fn tick() -> i32 {
                 session.engine.lifecycle().host_code()
             }
             Err(failure) => {
-                set_error(format!("tick 失败: {failure}"));
+                let message = format!("tick 失败: {failure}");
+                push_host_alert(|queue| queue.push_runtime_error(&message));
+                drop_script_dialogs();
+                set_error(message);
                 -2
             }
         }
@@ -1731,10 +2032,17 @@ pub fn status_text() -> String {
                     if dialog_count > 0 {
                         out.push_str(&format!(" dialog={dialog_count}"));
                     }
+                    if let Some((words, scenarios, calls)) =
+                        session.engine.translation_counts()
+                    {
+                        out.push_str(&format!(
+                            " translate={words} scenario={scenarios} calls={calls}"
+                        ));
+                    }
                     return;
                 }
                 let report = session.engine.last_report().clone();
-                let diags = session.engine.take_diags().len();
+                let diags = session.diags_total;
                 let dialog_count = lock_or_recover(&DIALOG_SNAPSHOT).dialogs.len();
                 let clipped = session.engine.sound_clipped_samples();
                 let rt_silence = session.engine.sound_rt_silence_samples();
@@ -1775,6 +2083,21 @@ pub fn status_text() -> String {
                             movie.underrun_frames
                         ));
                     }
+                }
+                if let Some(stats) = session.engine.translation_stats() {
+                    out.push_str(&format!(
+                        " tr[word={}/{} scen={}/{} units={} calls={}/{} lit={}/{} err={}]",
+                        stats.word_hits,
+                        stats.word_misses,
+                        stats.scenario_line_hits,
+                        stats.scenario_line_misses,
+                        stats.scenario_units,
+                        stats.call_hits,
+                        stats.call_misses,
+                        stats.literal_hits,
+                        stats.literal_misses,
+                        stats.scenario_rewrite_errors
+                    ));
                 }
                 // 设备侧交付:short>0 = 环被抽干(我们补了静音)。
                 if let Some(audio) = session.audio.as_ref() {
@@ -1973,6 +2296,7 @@ pub fn lifecycle_code() -> i32 {
 pub fn shutdown() -> bool {
     flush_logs();
     clear_dialog_state();
+    clear_alert_state();
     SESSION.with(|slot| slot.borrow_mut().take().is_some())
 }
 
@@ -2016,18 +2340,69 @@ pub fn probe_game_root(path: &str) -> String {
         return "{\"ok\":false,\"reason\":\"路径为空\"}".to_string();
     }
     match Project::discover(std::path::Path::new(trimmed), None) {
-        Ok(project) => format!(
-            "{{\"ok\":true,\"root\":\"{}\",\"kind\":\"{}\",\"packs\":{},\"updates\":{}}}",
-            yu_engine::project::json_escape(&project.root().to_string_lossy()),
-            project.entry().kind(),
-            project.packs().base.len(),
-            project.packs().updates.len(),
-        ),
+        Ok(project) => {
+            // 引擎版本来自 `ysc.ybn` 容器头(数据自证),不是猜的。
+            // 版本只用于展示:壳只挡非 YU-RIS(见 `supported_engine_version`),
+            // 未知(0)与各版本带(含 5xx 商业)都放行尝试。
+            let version = project.ysc_version().unwrap_or(0);
+            let supported = yu_engine::identity::supported_engine_version(version);
+            format!(
+                "{{\"ok\":true,\"root\":\"{}\",\"kind\":\"{}\",\"packs\":{},\
+                 \"updates\":{},\"version\":{},\"supported\":{}}}",
+                yu_engine::project::json_escape(&project.root().to_string_lossy()),
+                project.entry().kind(),
+                project.packs().base.len(),
+                project.packs().updates.len(),
+                version,
+                supported,
+            )
+        }
         Err(failure) => format!(
             "{{\"ok\":false,\"reason\":\"{}\"}}",
             yu_engine::project::json_escape(&failure.to_string())
         ),
     }
+}
+
+/// 纯 Rust 的文本/角色表导出入口(JNI 与宿主测试共用;不启动引擎)。
+pub fn export_text_to_paths(
+    data_root: &str,
+    out_dir: &str,
+    format: &str,
+    text_codec: &str,
+    script_key: &str,
+) -> Result<String, String> {
+    use yu_engine::export::{self, ExportFormat, ExportOptions, TextCodecChoice};
+
+    let format = ExportFormat::parse(format)?;
+    let text_codec = if text_codec.trim().is_empty() {
+        TextCodecChoice::Auto
+    } else {
+        TextCodecChoice::parse(text_codec)?
+    };
+    let script_key = if script_key.trim().is_empty() {
+        None
+    } else {
+        Some(yu_engine::keys::ScriptKey::parse_hex(script_key)?)
+    };
+    let project = Project::discover(Path::new(data_root), None).map_err(|e| e.message)?;
+    let options = ExportOptions {
+        text_codec,
+        script_key,
+        // translate.json 与 CLI 一致包含 literals(按钮/菜单/对话框);
+        // 之前按 CSV 判定会让安卓产物缺 UI 字面量,与桌面不可互换。
+        include_literals: true,
+        format,
+        runtime_characters: false,
+        runtime_ticks: 600,
+    };
+    let report =
+        export::export_project(&project, Path::new(out_dir), &options).map_err(|e| e.message)?;
+    Ok(if format == ExportFormat::TranslateJson {
+        export::summary_translate(&report)
+    } else {
+        export::summary(&report)
+    })
 }
 
 // ---------------------------------------------------------------- JNI exports
@@ -2050,6 +2425,17 @@ mod jni_entry {
                 .new_string("")
                 .expect("allocating an empty Java string must succeed"),
         }
+    }
+
+    /// 读取一个 Java 字符串参数;失败返回中文错误(调用方转 `ERR: ...`)。
+    fn jstring_arg(
+        env: &mut JNIEnv<'_>,
+        value: &JString<'_>,
+        name: &str,
+    ) -> Result<String, String> {
+        env.get_string(value)
+            .map(Into::into)
+            .map_err(|error| format!("{name} 无法读取: {error}"))
     }
 
     #[no_mangle]
@@ -2144,6 +2530,54 @@ mod jni_entry {
         _class: JClass<'_>,
     ) -> jint {
         tick() as jint
+    }
+
+    /// 从游戏根目录的 exe 资源里取窗口图标(`RT_GROUP_ICON` / `RT_ICON`)。
+    ///
+    /// 返回 `[width, height, ARGB_8888...]`;空数组 = 没有可解图标。
+    /// 读取上限 64 MiB,且会扫根目录下所有 exe(按大小降序)—— **不要**
+    /// 在 UI 线程调用,扫描/解码放后台线程。
+    #[no_mangle]
+    pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeGameIcon<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        root: JString<'local>,
+    ) -> JIntArray<'local> {
+        let Ok(root) = env.get_string(&root) else {
+            return JIntArray::default();
+        };
+        let path = PathBuf::from(root.to_string_lossy().into_owned());
+        let Some(icon) = yu_engine::identity::load_icon(&path) else {
+            return JIntArray::default();
+        };
+        let width = icon.width as usize;
+        let height = icon.height as usize;
+        let Some(count) = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_add(2))
+        else {
+            return JIntArray::default();
+        };
+        let Ok(count_i32) = jint::try_from(count) else {
+            return JIntArray::default();
+        };
+        let Ok(array) = env.new_int_array(count_i32) else {
+            return JIntArray::default();
+        };
+        let mut pixels = Vec::with_capacity(count);
+        pixels.push(icon.width as jint);
+        pixels.push(icon.height as jint);
+        for rgba in icon.rgba.chunks_exact(4) {
+            let a = u32::from(rgba[3]);
+            let r = u32::from(rgba[0]);
+            let g = u32::from(rgba[1]);
+            let b = u32::from(rgba[2]);
+            pixels.push(((a << 24) | (r << 16) | (g << 8) | b) as jint);
+        }
+        if env.set_int_array_region(&array, 0, &pixels).is_err() {
+            return JIntArray::default();
+        }
+        array
     }
 
     #[no_mangle]
@@ -2352,6 +2786,61 @@ mod jni_entry {
         to_jstring(&mut env, probe_game_root(&text))
     }
 
+    /// 导出文本/角色表(跨平台 `yu-engine::export`;不启动引擎、不碰渲染线程)。
+    ///
+    /// - `format`:`translate-json`(只出 `translate.json`:角色 + 正文)或 `csv`;
+    /// - `text_codec`:`auto`/`cp932`/`gbk`/`big5`(空 = `auto`);
+    /// - `script_key`:显式 8 位十六进制密钥(空 = 自动探测)。
+    ///
+    /// 返回 `OK: <summary>` / `ERR: ...`。纯文件 IO,可在任意后台线程调用;
+    /// 大工程会阻塞数秒,壳侧不要放在 UI 线程。
+    #[no_mangle]
+    pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeExportText<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        data_root: JString<'local>,
+        out_dir: JString<'local>,
+        format: JString<'local>,
+        text_codec: JString<'local>,
+        script_key: JString<'local>,
+    ) -> JString<'local> {
+        let data_root = match jstring_arg(&mut env, &data_root, "dataRoot") {
+            Ok(value) => value,
+            Err(message) => {
+                set_error(message.clone());
+                return to_jstring(&mut env, format!("ERR: {message}"));
+            }
+        };
+        let out_dir = match jstring_arg(&mut env, &out_dir, "outDir") {
+            Ok(value) => value,
+            Err(message) => {
+                set_error(message.clone());
+                return to_jstring(&mut env, format!("ERR: {message}"));
+            }
+        };
+        let format_text = jstring_arg(&mut env, &format, "format").unwrap_or_default();
+        let text_codec_text =
+            jstring_arg(&mut env, &text_codec, "textCodec").unwrap_or_default();
+        let script_key_text =
+            jstring_arg(&mut env, &script_key, "scriptKey").unwrap_or_default();
+        match export_text_to_paths(
+            &data_root,
+            &out_dir,
+            &format_text,
+            &text_codec_text,
+            &script_key_text,
+        ) {
+            Ok(summary) => {
+                clear_error();
+                to_jstring(&mut env, format!("OK: {summary}"))
+            }
+            Err(message) => {
+                set_error(message.clone());
+                to_jstring(&mut env, format!("ERR: {message}"))
+            }
+        }
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeStatus<'local>(
         mut env: JNIEnv<'local>,
@@ -2437,6 +2926,34 @@ mod jni_entry {
         to_jstring(&mut env, pending_dialogs_json())
     }
 
+    /// 取走最新一条非模态提示(Recoverable 警告);`null` = 没有。
+    ///
+    /// 与 DIALOG 分开:警告不阻塞游戏,壳用 Toast/横幅提示即可。
+    #[no_mangle]
+    pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeTakeHint<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+    ) -> JString<'local> {
+        let hint = take_hint();
+        if hint.is_empty() {
+            // 稳态不分配 Java 字符串(每帧都会轮询)。
+            return JString::default();
+        }
+        to_jstring(&mut env, hint)
+    }
+
+    /// 启动进度 JSON(壳在 UI 线程轮询,显示 spinner)。
+    ///
+    /// 契约见 `yu_engine::host_ui::boot_progress_json`:
+    /// `{"active":true,"stage":"mount","detail":"挂载游戏数据…"}`。
+    #[no_mangle]
+    pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeBootProgress<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+    ) -> JString<'local> {
+        to_jstring(&mut env, yu_engine::host_ui::boot_progress_json())
+    }
+
     /// 回答一条 DIALOG(可从任意线程调用;渲染线程下一帧应用)。
     ///
     /// 返回 `OK` 或 `ERR: ...`。`ERR` 时壳应**保持对话框打开**(输入文本
@@ -2507,6 +3024,19 @@ mod jni_entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_text_validates_arguments_before_io() {
+        let error = export_text_to_paths("nope", "out", "xml", "", "").unwrap_err();
+        assert!(error.contains("format"), "应报 format,实际: {error}");
+
+        let error = export_text_to_paths("nope", "out", "translate-json", "utf8", "").unwrap_err();
+        assert!(error.contains("text-codec"), "应报 text-codec,实际: {error}");
+
+        let error =
+            export_text_to_paths("nope", "out", "translate-json", "auto", "zz").unwrap_err();
+        assert!(error.contains("script_key"), "应报 script_key,实际: {error}");
+    }
 
     #[test]
     fn run_config_defaults_match_cli() {
@@ -2836,5 +3366,20 @@ mod tests {
             "魔数不符的 .ypf 不能当入口(旧壳手抄版会误判为真): {reply}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_dialog_answer_is_idempotent_after_state_clear() {
+        // tick 失败/panic 路径会先 `nativeShutdown()` 清空快照,再让壳显示
+        // shutdown 前捕获的 JSON。此时确认宿主消息必须按 ID 区间幂等成功,
+        // 不能报“不存在”把对话框卡死。
+        assert!(
+            answer_dialog(HOST_DIALOG_ID_BASE, 1, None).is_ok(),
+            "已清空的宿主消息确认必须成功"
+        );
+        assert!(
+            answer_dialog(HOST_DIALOG_ID_BASE, 2, None).is_err(),
+            "宿主消息只有 OK 按钮,序号 2 必须显式拒绝"
+        );
     }
 }
