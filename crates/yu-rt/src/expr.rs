@@ -357,6 +357,20 @@ pub trait VarAccess {
 pub struct Evaluator<'a> {
     access: &'a mut dyn VarAccess,
     codec: yu_format::Codec,
+    /// 官方「整数路径」(`0x7b99c4` 为奇数)语义。
+    ///
+    /// 证据(0.495 `yu-ris.exe`):
+    /// - ysc 参数类型 3(`ParamKind::Other(3)`,如 `LOOP` 的 `SET`)在
+    ///   `0x4620b8` 的求值表里映射到 `0x426870`;该 wrapper 置
+    ///   `0x7b99c4=1`(整数模式)后调表达式机 `0x426760`;
+    /// - 整数模式下压 f64 常量走 `0x4287e8`:
+    ///   `or 0xC00; fldcw; fistp qword` —— 显式向零截断后只压 i64 槽;
+    /// - `/`、`%` 等的整数分支只读 i64 槽(`0x4294ec`、`0x4295a0`),
+    ///   与浮点分支互斥。
+    ///
+    /// 默认 `false`(按运行期值类型分派);仅官方整数参数的求值入口
+    /// (`Vm::eval_window_int`)打开。
+    int_flavor: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -364,12 +378,23 @@ impl<'a> Evaluator<'a> {
         Self {
             access,
             codec: yu_format::Codec::Cp932,
+            int_flavor: false,
         }
     }
 
     /// 按执行层全局 codec 扫描字符串字面量。
     pub fn with_codec(access: &'a mut dyn VarAccess, codec: yu_format::Codec) -> Self {
-        Self { access, codec }
+        Self {
+            access,
+            codec,
+            int_flavor: false,
+        }
+    }
+
+    /// 切到官方整数路径(证据见 [`Self::int_flavor`])。
+    pub fn with_int_flavor(mut self) -> Self {
+        self.int_flavor = true;
+        self
     }
 
     /// 执行整个窗口,返回剩余栈。
@@ -659,9 +684,16 @@ impl<'a> Evaluator<'a> {
             0x4c if ins.payload.len() == 8 => {
                 stack.push(Slot::Val(Value::Int(read_i64(&ins.payload)?)))
             }
-            0x46 if ins.payload.len() == 8 => stack.push(Slot::Val(Value::Float(f64::from_bits(
-                read_i64(&ins.payload)? as u64,
-            )))),
+            0x46 if ins.payload.len() == 8 => {
+                let v = f64::from_bits(read_i64(&ins.payload)? as u64);
+                // 官方整数模式:0x4287e8 用 `or 0xC00 + fistp qword` 把 f64
+                // 向零截断后压入 i64 槽(证据见 `int_flavor` 文档)。
+                stack.push(Slot::Val(if self.int_flavor {
+                    Value::Int(v as i64)
+                } else {
+                    Value::Float(v)
+                }));
+            }
             0x4d => stack.push(Slot::Val(Value::Str(decode_string_literal_with(
                 &ins.payload,
                 self.codec,
@@ -670,6 +702,16 @@ impl<'a> Evaluator<'a> {
                 let r = var_of(ins).ok_or_else(|| malformed(ins, "变量引用载荷不是 3 字节"))?;
                 if ins.op == 0x48 {
                     let v = self.access.read(r, &[])?;
+                    // 整数模式只认 i64 槽:FLT 变量取值向零截断(§3.9.3 的
+                    // 整数路径由 `0x7b99c4` 锁定,不因值类型回退浮点)。
+                    let v = if self.int_flavor {
+                        match v {
+                            Value::Float(f) => Value::Int(f as i64),
+                            other => other,
+                        }
+                    } else {
+                        v
+                    };
                     stack.push(Slot::Val(v));
                 } else {
                     stack.push(Slot::Ref(r));
@@ -694,6 +736,10 @@ impl<'a> Evaluator<'a> {
                 for slot in stack.iter().skip(at + 1) {
                     match slot {
                         Slot::Val(Value::Int(v)) => indices.push(*v),
+                        // 整数模式下 FLT 下标向零截断(与整数路径同口径)。
+                        Slot::Val(Value::Float(v)) if self.int_flavor => {
+                            indices.push(*v as i64)
+                        }
                         Slot::Val(other) => {
                             return Err(diag::fatal(
                                 code::rt::VAR_TYPE,
@@ -745,12 +791,30 @@ impl<'a> Evaluator<'a> {
                         return Err(underflow(ins));
                     }
                 };
-                let v = binary(ins.op, &lhs, &rhs)?;
+                let v = if self.int_flavor {
+                    binary_int(ins.op, &lhs, &rhs)?
+                } else {
+                    binary(ins.op, &lhs, &rhs)?
+                };
                 stack.push(Slot::Val(v));
             }
             0x52 => {
                 let v = pop_val(stack, ins, self.access)?;
-                stack.push(Slot::Val(v.neg()?));
+                // 官方一元 `-`(0x428858):整数路径 `sub/sbb` 自减,
+                // 浮点路径 `fchs`;整数模式下 f64 先转 i64。
+                let v = if self.int_flavor {
+                    let n = int_of(&v).ok_or_else(|| {
+                        diag::fatal(
+                            code::rt::VAR_TYPE,
+                            Boundary::Script,
+                            format!("一元 - 需要数值,得到 {}", v.type_name()),
+                        )
+                    })?;
+                    Value::Int(n.wrapping_neg())
+                } else {
+                    v.neg()?
+                };
+                stack.push(Slot::Val(v));
             }
             0x69 => {
                 let v = pop_val(stack, ins, self.access)?;
@@ -793,6 +857,45 @@ fn pop_val(
         Some(Slot::Ref(r)) => access.read(r, &[]),
         None => Err(underflow(ins)),
     }
+}
+
+/// 整数路径的操作数取值:INT 原样,FLT 向零截断(官方 `fistp` 截断)。
+fn int_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Float(f) => Some(*f as i64),
+        Value::Str(_) => None,
+    }
+}
+
+/// 官方整数路径的二元运算(`0x7b99c4` 奇数)。
+///
+/// 仅数值操作数走 i64;字符串仍交给 [`binary`](`+` 拼接/比较的已验证语义),
+/// 避免把字符串表达式误送进整数算术。除零与 `%` 的 0 结果沿用
+/// [`Value::div`]/[`Value::rem`] 的官方口径(0x4294ec/0x4295a0)。
+fn binary_int(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
+    let (Some(a), Some(b)) = (int_of(lhs), int_of(rhs)) else {
+        return binary(op, lhs, rhs);
+    };
+    Ok(match op {
+        0x2a => Value::Int(a.wrapping_mul(b)),
+        0x2b => Value::Int(a.wrapping_add(b)),
+        0x2d => Value::Int(a.wrapping_sub(b)),
+        0x2f => Value::Int(if b == 0 { 0 } else { a.wrapping_div(b) }),
+        0x25 => Value::Int(if b == 0 { 0 } else { a.wrapping_rem(b) }),
+        0x41 => Value::Int(a & b),
+        0x4f => Value::Int(a | b),
+        0x5e => Value::Int(a ^ b),
+        0x21 => Value::Int((a != b) as i64),
+        0x3d => Value::Int((a == b) as i64),
+        0x3c => Value::Int((a < b) as i64),
+        0x3e => Value::Int((a > b) as i64),
+        0x53 => Value::Int((a <= b) as i64),
+        0x5a => Value::Int((a >= b) as i64),
+        0x26 => Value::Int(((a != 0) && (b != 0)) as i64),
+        0x7c => Value::Int(((a != 0) || (b != 0)) as i64),
+        _ => unreachable!("binary_int() 调用点已限定 opcode"),
+    })
 }
 
 fn binary(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
@@ -1007,10 +1110,13 @@ pub fn decode_self_delimited(
 
 /// 在 `window + tail` 的视图里从 `start` 扫到界定符 `term`。
 ///
-/// 与字面量解码器同一套规则:反斜杠转义跳 2 字节;lead 字节**仅在下一个
-/// 字节是当前编码的合法 trail 时**才成对跳过。trail 不合法(如 v555 用
-/// Big5 静态表扫 SJIS 半角假名后紧跟的界定符 `0x22`)按单字节继续,
-/// 不能把界定符吞进「双字节」。
+/// 与字面量解码器同一套规则(此处只关心界定符落点,不解内容):
+/// 1. 界定符闭合优先;
+/// 2. `\` + 界定符:收尾位(`limit - 1`)是官方字面量的真收尾,按单字节
+///    让界定符命中;段内位置是翻译重写器转义的引号,成对跳过;
+/// 3. lead 字节仅在下一字节是当前编码的合法 trail 时成对跳过
+///    (`Codec::forms_two_byte`;三种编码的合法 trail 都不含 `0x22`,
+///    不会把界定符吞进「双字节」)。
 fn scan_literal_term(
     window: &[u8],
     tail: &[u8],
@@ -1030,7 +1136,19 @@ fn scan_literal_term(
             return Some(index);
         }
         if byte == b'\\' {
-            index += 2;
+            // 与字面量解码器同一条位置规则:`\` + 界定符在收尾位(limit-1)
+            // 是官方字面量的真收尾(`<v555-kuro>` 字体脚本),按单字节让
+            // 界定符闭合;在段内则是翻译重写器转义的引号,成对跳过。
+            let next = if index + 1 < window.len() {
+                Some(window[index + 1])
+            } else {
+                tail.get(index + 1 - window.len()).copied()
+            };
+            if next == Some(term) && index + 1 + 1 != limit {
+                index += 2;
+                continue;
+            }
+            index += 1;
             continue;
         }
         if codec.is_lead(byte) {
@@ -1193,16 +1311,18 @@ pub fn decode_string_literal_with(
     let mut i = 0usize;
     while i < body.len() {
         let b = body[i];
+        // 界定符检查先于转义。`\` + 界定符有两种产源,按位置区分:
+        // - 官方字面量的收尾引号(界定符 = payload 末字节;`<v555-kuro>`
+        //   `es_fontcg.yst@358` 的比较字面量 `22 5c 22`,内容 = `\`)→
+        //   `\` 保持字面,界定符闭合;
+        // - 翻译重写器(`yu-format::literal::escape`)转义的段内引号
+        //   `\"`(后面必有真正的收尾引号)→ 解成 `"`。
+        // `\n`/`\t` 等常规转义不受影响(`ysvr` 字符串初值 `a\nb` → a LF b)。
         if b == term {
             return Ok(out);
         }
         if b == b'\\' {
-            i += 1;
-            match body.get(i) {
-                Some(b'\\') => out.push(b'\\'),
-                Some(b'n') => out.push(0x0A),
-                Some(b't') => out.push(0x09),
-                Some(other) => out.push(*other),
+            match body.get(i + 1) {
                 None => {
                     return Err(diag::fatal(
                         code::rt::EXPR_MALFORMED,
@@ -1210,8 +1330,34 @@ pub fn decode_string_literal_with(
                         "字符串字面量以反斜杠结尾",
                     ))
                 }
+                Some(x) if *x == term => {
+                    if i + 1 == body.len() - 1 {
+                        // 收尾:界定符优先,`\` 字面;下一轮命中界定符闭合。
+                        out.push(b);
+                        i += 1;
+                    } else {
+                        // 段内:重写器转义引号,解回 `"`,连同 `\` 一起消费。
+                        out.push(*x);
+                        i += 2;
+                    }
+                }
+                Some(b'\\') => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                Some(b'n') => {
+                    out.push(0x0A);
+                    i += 2;
+                }
+                Some(b't') => {
+                    out.push(0x09);
+                    i += 2;
+                }
+                Some(other) => {
+                    out.push(*other);
+                    i += 2;
+                }
             }
-            i += 1;
             continue;
         }
         if codec.is_lead(b) {
@@ -1274,6 +1420,39 @@ mod tests {
         let mut w = vec![0x48, 3, 0, 0x40, 0x10, 0x00];
         w.extend_from_slice(&[0x42, 1, 0, 2, 0x2a, 0, 0, 0x42, 1, 0, 1, 0x2b, 0, 0]);
         assert_eq!(ev(&w).unwrap(), Value::Int(11));
+    }
+
+    /// 官方整数路径:FLT 常量向零截断后按 i64 运算。
+    ///
+    /// `8*2/16.6667` 官方 = `16/16` = 1;浮点系 = 1.0? 否,16/16.6667
+    /// ≈ 0.96。样本 `es_select.yst:544` 的计数正是这一形态。
+    #[test]
+    fn int_flavor_truncates_float_literals_and_uses_i64_division() {
+        let mut w = vec![0x42, 1, 0, 8, 0x42, 1, 0, 2, 0x2a, 0, 0];
+        w.extend_from_slice(&[0x46, 8, 0]);
+        w.extend_from_slice(&16.666666666666668f64.to_bits().to_le_bytes());
+        w.push(0x2f);
+        w.extend_from_slice(&[0, 0]);
+
+        let mut acc = Fixed {
+            scalar: Value::Int(8),
+            array: Vec::new(),
+        };
+        let int = Evaluator::new(&mut acc)
+            .with_int_flavor()
+            .eval_value(&w)
+            .expect("int flavor");
+        assert_eq!(int, Value::Int(1), "16 / trunc(16.6667) = 1");
+
+        let mut acc = Fixed {
+            scalar: Value::Int(8),
+            array: Vec::new(),
+        };
+        let float = Evaluator::new(&mut acc).eval_value(&w).expect("auto");
+        assert!(
+            matches!(float, Value::Float(v) if (v - 16.0 / 16.666666666666668).abs() < 1e-12),
+            "对照:浮点系是 0.96,不是 1;得到 {float:?}"
+        );
     }
 
     #[test]
@@ -1425,6 +1604,41 @@ mod tests {
         let window = [0x22u8, 0xc5, 0x40, 0x22];
         let found = scan_literal_term(&window, &[], 1, 0x22, window.len(), yu_format::Codec::Big5);
         assert_eq!(found, Some(3));
+        // 段内转义引号(重写器产物)不提前闭合:真收尾在最后。
+        let window = [0x22u8, 0x5c, 0x22, 0x5c, 0x22, 0x22];
+        let found = scan_literal_term(&window, &[], 1, 0x22, window.len(), yu_format::Codec::Big5);
+        assert_eq!(found, Some(5));
+    }
+
+    /// `<v555-kuro>` `es_fontcg.yst@358` 实测字节(2026-11-24):比较字面量
+    /// `22 5c 22` 的内容是单个 `\`(路径分隔符判定表)。收尾位的 `\` +
+    /// 界定符:界定符优先,`\` 字面;常规转义 `\n` 不受影响(`ysvr` 初值
+    /// `a\nb` → a LF b)。段内 `\"` 是翻译重写器的转义引号,解回 `"`。
+    #[test]
+    fn terminator_wins_over_escape_backslash() {
+        let raw = [0x22u8, 0x5c, 0x22];
+        let out =
+            decode_string_literal_with(&raw, yu_format::Codec::Big5).expect("backslash literal");
+        assert_eq!(out, vec![0x5c]);
+        let out =
+            decode_string_literal_with(&raw, yu_format::Codec::Cp932).expect("cp932 too");
+        assert_eq!(out, vec![0x5c]);
+
+        // 段内转义引号(重写器产物):`" \" "` → 内容 = 一个 `"`;
+        // `" \" \" "` → 内容 = 两个 `"`。
+        let raw = [0x22u8, 0x5c, 0x22, 0x22];
+        let out =
+            decode_string_literal_with(&raw, yu_format::Codec::Big5).expect("escaped quote");
+        assert_eq!(out, vec![0x22]);
+        let raw = [0x22u8, 0x5c, 0x22, 0x5c, 0x22, 0x22];
+        let out =
+            decode_string_literal_with(&raw, yu_format::Codec::Big5).expect("two escaped quotes");
+        assert_eq!(out, vec![0x22, 0x22]);
+
+        let raw = b"\"a\\nb\"";
+        let out =
+            decode_string_literal_with(raw, yu_format::Codec::Cp932).expect("newline escape");
+        assert_eq!(out, vec![b'a', 0x0a, b'b']);
     }
 
     #[test]

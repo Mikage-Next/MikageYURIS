@@ -33,9 +33,9 @@ DIALOG 共用同一份 `nativePendingDialogs()` 快照和 `DialogPresenter`。
 - 启动失败:在 `MainActivity`(游戏界面)弹,确认后才回配置页;
 - 游戏内 Fatal/tick 失败/panic:成功 tick 后立刻弹在当前游戏画面上
   (tick 失败/panic 保留最后一帧),确认后回配置页;
-- **警告(Recoverable)不弹模态框**:`nativeTakeHint()` 取最新一条,
-  `MainActivity` 用 Toast 提示(有对话框时让位,3 秒最多一次);
-  否则每帧资源缺失会直接把游戏堵死;
+- **警告(Recoverable)不弹任何提示**:只进 logcat/诊断日志,不阻塞
+  游戏也不弹胶囊。资源缺失/缺字形这类警告在正常游戏里可能频繁出现,
+  提示会刷屏;用户可见的只有崩溃级消息(2026-11-25 主人政策);
 - `unimplemented/info/verbose` 只进诊断面板,不弹给用户;
 - 宿主消息 ID 从 `host_ui::HOST_DIALOG_ID_BASE = 1 << 40` 起,
   不能超过 f64 精确整数范围(JSON 数字用 f64 承载)。
@@ -144,6 +144,32 @@ Windows 下 NDK 的 sh 版 `*-clang` 无法被 Rust exec,`build.sh` 会自动改
 同理,若出现 `modules-2.lock ... 拒绝访问`,说明有 IDE 正在使用同一份缓存;
 独立 home 可绕开。
 
+## 界面语言
+
+壳的菜单/设置/帮助支持多语言,**与游戏正文无关**(正文翻译走
+`translate.json`)。入口有两处:
+
+- 游戏库 / 游戏详情右上角「文A」按钮 → 弹窗;
+- 全局设置 → 显示与输入 → 界面语言(显示当前生效语言)。
+
+支持**跟随系统**(按 `Locale.getDefault()` 识别,中文按脚本/地区分简繁)、
+English、简体中文、繁體中文、日本語、한국어、Español、Français、Deutsch、
+Português (Brasil)、Русский。
+
+- 词条在 `app/src/main/assets/i18n/<tag>.json`,**键 = 中文原文**;简体中文
+  不另存表(键本身就是译文)。缺条目先回落英文、再回落中文原文,新增文案
+  即使没翻译也不会显示空白;带 `%s` / `%d` 的是格式串。
+- 实现 `I18n.java` 故意放在 Java 源集:`:runtime` 轻量 Tyranor 模块复用
+  `app/src/main/java` 但不编译 Kotlin,游戏页的启动/错误文案也要走同一份
+  语言表;两个 APK 都打包同一份 `assets`。
+- 选择持久化在 `yu_kernel` 首选项的 `ui_language`(`""` = 跟随系统),
+  切换后立即 `recreate()` 当前 Activity;语言名在弹窗里一律用母语显示。
+- 新增语言:在 `I18n.SUPPORTED` / `displayName` 注册标签,加一份
+  `assets/i18n/<tag>.json` 即可;英文底表 184 条是完整覆盖基线。
+- 验证(2026-11-26,Medium_Phone_API_36.1):系统 en-US 首次启动自动英文;
+  切简体中文、日本語立即生效,强杀重启后保持;全局设置页、游戏详情页、
+  帮助页均按所选语言显示。
+
 ## 壳侧开关(发布 / 诊断)
 
 `SetupActivity` 的两个开关都会持久化并传给游戏页:
@@ -223,76 +249,97 @@ adb logcat -s yu-android                    # 每帧一行 status(含 fps)
 `/sdcard/Android/data/org.yuris.kernel/files/save/`),与桌面 `save/` 语义一致,
 `.sd` 字节级同构。
 
-## Tyranor-Next 第三方运行时模块(额外 APK)
+## Tyranor-Next 运行时模块(两种形态)
 
-同一个壳可以再打一份 `applicationId = com.tyranor.runtime.yuris.kernel` 的
-APK,作为 Tyranor-Next 的第三方运行时模块。宿主按包名前缀
-`com.tyranor.runtime.*` 发现模块,再用显式 Intent 派发:
+模块是**独立 APK**,由 Tyranor-Next 按包名前缀 `com.tyranor.runtime.*` +
+action 发现,再用显式 Intent 派发:
 
 - action `com.tyranor.runtime.action.LAUNCH`;
 - extra `com.tyranor.runtime.extra.FOLDER_PATH`(游戏根目录绝对路径);
 - 可选 `GAME_TITLE` / `PROTOCOL_VERSION`(当前 1)/ `SETTINGS`。
 
-宿主不传 SAF URI,也不代授存储权限;本壳本来就按真实路径读写,首次启动
-仍需用户自己授「所有文件访问」。模块入口在 `SetupActivity`;收到
-`FOLDER_PATH` 后落到与手动选目录相同的状态,权限与字体就绪即自动进游戏,
-正常退出游戏会关掉配置页回到 Tyranor。
+宿主不传 SAF URI,也不代授存储权限;模块本来就按真实路径读写,首次启动
+仍需用户自己授「所有文件访问」。
+
+| 形态 | Gradle 模块 | 入口 | 适用 |
+|---|---|---|---|
+| **轻量模块**(推荐) | `:runtime` | `TyranorRuntimeActivity` → 直接进游戏 | 日常游玩:无游戏库/配置页/Compose,`.so` 压缩,arm64 瘦包约 6 MB |
+| 整套壳(旧) | `:app`(`-PyurisChannel=tyranor`) | `SetupActivity` | 需要在手机端改目录/字体/高级参数时 |
+
+轻量模块**只有协议入口 + 游戏页**:收到 `FOLDER_PATH` 后校验路径、要存储
+权限,然后把文件夹直接交给 `MainActivity`;启动后入口立即 `finish()`,正常
+退出游戏直接回 Tyranor。配置全部走 1.73 的静态声明(游戏抽屉「引擎设置」),
+不再需要模块自己的配置页。
 
 构建(不影响普通 `org.yuris.kernel` 包):
 
 ```bash
-# 模拟器(x86_64)
-YURIS_APK_CHANNEL=tyranor BUILD_TYPE=release YURIS_APK_VARIANTS=x86_64 \
+# 轻量模块,真机(arm64-v8a,约 6 MB)
+YURIS_APK_CHANNEL=tyranor-module BUILD_TYPE=release YURIS_APK_VARIANTS=arm64-v8a \
+  tools/android/build.sh arm64-v8a
+
+# 轻量模块,模拟器(x86_64)
+YURIS_APK_CHANNEL=tyranor-module BUILD_TYPE=release YURIS_APK_VARIANTS=x86_64 \
   tools/android/build.sh x86_64
 
-# 真机(arm64-v8a)
-YURIS_APK_CHANNEL=tyranor BUILD_TYPE=release YURIS_APK_VARIANTS=arm64-v8a \
-  tools/android/build.sh arm64-v8a
-```
-
-通用包(arm64-v8a + x86_64)用 `YURIS_APK_VARIANTS=universal` 且不传 ABI
-参数:
-
-```bash
-YURIS_APK_CHANNEL=tyranor BUILD_TYPE=release YURIS_APK_VARIANTS=universal \
+# universal(arm64-v8a + x86_64,约 12 MB)
+YURIS_APK_CHANNEL=tyranor-module BUILD_TYPE=release YURIS_APK_VARIANTS=universal \
   tools/android/build.sh
 ```
 
-产物在 `target/android-apks/app-tyranor-release-<abi>.apk`。安装后在
+产物在 `target/android-apks/yu-ris-runtime-release-<abi>.apk`。安装后在
 Tyranor-Next 的「工具 → 引擎模块管理」里**手动启用**(默认禁用),再重扫
-游戏库;扫描/设置/导入声明都在
-`app/src/main/res/raw/tyranor_runtime.json`:
+游戏库;扫描/设置/存档/导入声明都在
+`runtime/src/main/res/raw/tyranor_runtime.json`:
 
 ```json
 {
   "protocol": 1,
-  "label": "YU-RIS Kernel",
+  "label": "Yu-ris Runtime",
   "scan": {
     "match": "any",
-    "extensions": [".ypf"],
-    "markers": ["data.ypf", "data/ysbin", "ysbin"]
+    "extensions": [".ypf", ".ymv"],
+    "markers": ["yscfg.dat", "ys*.dll", "data.ypf", "data/*.ypf", "data/ysbin", "ysbin"]
   },
   "settings": {
     "version": 1,
     "items": [
-      { "key": "fps", "type": "enum", "title": "帧率", "default": "60",
+      { "key": "fps", "type": "enum", "title": "帧率上限", "default": "60",
         "options": [{ "value": "60", "title": "60 fps" }] },
-      { "key": "font", "type": "text", "title": "字体", "default": "", "maxLength": 1024 }
+      { "key": "font", "type": "text", "title": "字体", "default": "", "maxLength": 1024 },
+      { "key": "translate", "type": "boolean", "title": "运行时翻译", "default": true }
     ]
+  },
+  "saves": {
+    "version": 1,
+    "directory": "save"
   },
   "fileImports": {
     "version": 1,
     "items": [
-      { "key": "fonts", "title": "导入字体", "directory": "fonts", "multiple": true }
+      { "key": "fonts", "title": "导入字体", "directory": "fonts", "multiple": true },
+      { "key": "translate", "title": "导入翻译文件 translate.json", "directory": ".", "fileName": "translate.json" }
     ]
   }
 }
 ```
 
 当前暴露的单游戏设置(完整声明以 JSON 为准):`fps`、`mouse_mode`、
-`bilinear_scale`、`font_fallback`、`patch`、`translate`、`gpu_backend`、`movie_backend`、
-`font`、`debug_log`、`show_hud`。Tyranor 在游戏抽屉的「引擎设置」里按声明
-渲染;模块只能控制 title/description/type/default,卡片间距与样式由宿主决定。
+`gpu_backend`、`movie_backend`、`patch`、`save_codec`、`font`、`translate`、
+`bilinear_scale`、`font_fallback`、`prefetch`、`snapshot_defer`、`debug_log`、
+`show_hud`、`version_badge`、`vm_profile`、`asset_timing`、`tick_split`、`cg_timing`。
+Tyranor 在游戏抽屉的「引擎设置」里按声明渲染;模块只能控制
+title/description/type/default,卡片间距与样式由宿主决定。
+
+翻译链路:
+
+- 「导入翻译文件」把 `translate.json` 复制到 `<游戏目录>/translate.json`;
+- `translate` 开关打开(默认)且文件存在时,模块把该路径传给内核;
+- 开关关闭或文件不存在时不加载;模块不读取任意外部路径。
+
+存档声明为 `<游戏目录>/save`:轻量模块没有自定义存档目录,内核默认也写这里,
+因此由 Tyranor 统一做导入/导出/版本与 WebDAV 同步,不再有「自定义目录与宿主
+托管冲突」的问题。旧的整套壳渠道如果仍用自定义存档目录,不要启用宿主托管。
 
 字体链路:
 
@@ -307,20 +354,22 @@ Tyranor-Next 的「工具 → 引擎模块管理」里**手动启用**(默认禁
 - 普通 APK 的清单里也有同一个过滤器,但宿主的包名前缀检查会把它排除,
   因此不会被误识别;两包可并存安装。
 - 模块卡片引擎名显示为 `Plugin`;`label` 只出现在模块管理里。
-- 暂未声明 `saves` 托管:本壳允许自定义存档目录,声明后会和宿主托管冲突。
 - 改包名等于换模块身份,已有绑定不会迁移。
 
 模拟宿主派发(设备上已有游戏目录时):
 
 ```bash
-adb install -r target/android-apks/app-tyranor-release-x86_64.apk
+adb install -r target/android-apks/yu-ris-runtime-release-x86_64.apk
 adb shell appops set --uid com.tyranor.runtime.yuris.kernel \
   MANAGE_EXTERNAL_STORAGE allow
 adb shell am start -a com.tyranor.runtime.action.LAUNCH \
-  -n com.tyranor.runtime.yuris.kernel/org.yuris.kernel.SetupActivity \
+  -n com.tyranor.runtime.yuris.kernel/org.yuris.kernel.TyranorRuntimeActivity \
   --ei com.tyranor.runtime.extra.PROTOCOL_VERSION 1 \
   --es com.tyranor.runtime.extra.FOLDER_PATH /sdcard/Download/yugame
 ```
+
+任务/最近任务标签固定为 `Yu-ris Runtime`(入口与游戏页的 `label`),游戏
+退出后任务栈为空,直接回到 Tyranor。
 
 ## 数据布局
 

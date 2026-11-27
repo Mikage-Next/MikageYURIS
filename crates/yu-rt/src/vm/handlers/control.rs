@@ -37,6 +37,30 @@ impl Vm {
             frame.args[idx] = Some(ty.coerce(value));
             frame.arg_flags[idx] = true;
         }
+        // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
+        // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
+        // 默认零开销;用于核对 `@53`/`$55` 到队列参数的映射。
+        if sp_trace() {
+            let name = cmd
+                .windows
+                .first()
+                .and_then(|w| {
+                    let start = w.payload.iter().position(|b| *b == b'"')?;
+                    let rest = &w.payload[start + 1..];
+                    let len = rest.iter().position(|b| *b == b'"')?;
+                    Some(String::from_utf8_lossy(&rest[..len]).into_owned())
+                })
+                .unwrap_or_default();
+            static SP_TRACE_N: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let n = SP_TRACE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 60 {
+                eprintln!(
+                    "[sp] s{} pc{} -> {} args={:?}",
+                    st.script_id, cmd.pc, name, frame.args
+                );
+            }
+        }
         if st.frames.len() > GOSUB_MAX_CALLS {
             return Err(
                 crate::task::nesting_error("GOSUB", st.frames.len() - 1, GOSUB_MAX_CALLS).into(),
@@ -354,20 +378,15 @@ impl Vm {
             return Err(crate::task::nesting_error("LOOP", st.loops.len(), NEST_LIMIT).into());
         }
         // SET 缺省(空窗口)= 无限(手册)。
+        //
+        // 计数按官方**整数路径**求值(0.495 REA:ysc 类型 3 → `0x426870`
+        // → `0x7b99c4=1`;f64 常量向零截断,`/` 走 i64 分支)。样本
+        // `es_select.yst:544` 的计数是 `A*(B*2/16.6667)`:官方算作
+        // `A*((B*2)/16)`,按浮点算会得到不同轮数(2026-11-25 取证)。
         let limit = if cmd.windows[0].payload.is_empty() {
             -1
         } else {
-            match self.eval_window(st, &cmd.windows[0])? {
-                Value::Int(n) => n,
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::VAR_TYPE,
-                        Boundary::Script,
-                        format!("LOOP 计数必须是整数,得到 {}", other.type_name()),
-                    )
-                    .into())
-                }
-            }
+            self.eval_window_int(st, &cmd.windows[0])?
         };
         let end_pc = cmd.windows[1].rec.length;
         st.loops.push(LoopFrame {

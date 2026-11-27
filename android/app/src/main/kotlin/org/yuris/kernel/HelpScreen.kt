@@ -42,13 +42,22 @@ private data class HelpSection(
 
 private val HELP_SECTIONS = listOf(
     HelpSection(
+        "全局设置与单游戏配置",
+        listOf(
+            "游戏库右上角**齿轮** = 全局默认:字体、渲染、帧率、文本编码等,对所有游戏生效。",
+            "游戏详情页 = **单游戏配置**:只影响当前游戏;未修改的项继续跟随全局默认。",
+            "同一项两边都设置时**单游戏配置优先**;详情页最下方「恢复全局默认」只清当前游戏的覆盖。",
+            "字体只需在全局设置里配一次;个别游戏要换字体时,再在详情页覆盖。",
+        ),
+    ),
+    HelpSection(
         "字体(必选)",
         listOf(
             "**必选**:开始游戏前必须导入字体文件,或在系统字体列表里选一个;未选择时开始按钮保持禁用。",
             "推荐**自己导入等宽字体**(Noto Sans Mono CJK、思源等宽、更纱黑体 Mono 等);系统字体列表只作备选,比例字体在固定字宽排版下容易错位。",
             "游戏自带字体不一定出现在系统字体列表里;找不到就导入 **.ttf / .otf / .ttc**。",
             "汉化或运行时翻译时,主字体要覆盖目标汉字;缺字可打开「高级设置 → 缺字补全」。",
-            "字体是**全局设置**,换游戏仍沿用;导入字体的路径随配置保存。",
+            "字体默认在**游戏库右上角齿轮 → 全局设置**里配置一次,所有游戏沿用;单游戏可在详情页覆盖。",
         ),
     ),
     HelpSection(
@@ -128,12 +137,12 @@ fun HelpScreen(onBack: () -> Unit) {
     Scaffold(
         topBar = {
             YuTopBar(
-                title = "参数说明",
+                title = t("参数说明"),
                 leading = {
                     IconButton(onClick = onBack) {
                         Icon(
                             painter = painterResource(R.drawable.ic_arrow_back),
-                            contentDescription = "返回",
+                            contentDescription = t("返回"),
                         )
                     }
                 },
@@ -152,7 +161,7 @@ fun HelpScreen(onBack: () -> Unit) {
         ) {
             item {
                 Text(
-                    richText("下面这些参数会直接影响启动、排版和存档;正文里的**加粗**是常见坑。"),
+                    richText(t("下面这些参数会直接影响启动、排版和存档;正文里的**加粗**是常见坑。")),
                     style = MiuixTheme.textStyles.body2,
                     color = MiuixTheme.colorScheme.onBackgroundVariant,
                     lineHeight = 21.sp,
@@ -164,7 +173,7 @@ fun HelpScreen(onBack: () -> Unit) {
                         modifier = Modifier.padding(YuSpacing.cardH),
                         verticalArrangement = Arrangement.spacedBy(YuSpacing.gap),
                     ) {
-                        Text(section.title, style = MiuixTheme.textStyles.title3)
+                        Text(t(section.title), style = MiuixTheme.textStyles.title3)
                         section.points.forEach { point ->
                             Row(Modifier.fillMaxWidth()) {
                                 Text(
@@ -174,7 +183,7 @@ fun HelpScreen(onBack: () -> Unit) {
                                     modifier = Modifier.padding(end = 8.dp),
                                 )
                                 Text(
-                                    richText(point),
+                                    richText(t(point)),
                                     style = MiuixTheme.textStyles.body2,
                                     color = MiuixTheme.colorScheme.onBackgroundVariant,
                                     lineHeight = 21.sp,
@@ -184,7 +193,7 @@ fun HelpScreen(onBack: () -> Unit) {
                         }
                         section.links.forEach { (label, url) ->
                             Text(
-                                label,
+                                t(label),
                                 style = MiuixTheme.textStyles.body2,
                                 color = MiuixTheme.colorScheme.primary,
                                 textDecoration = TextDecoration.Underline,

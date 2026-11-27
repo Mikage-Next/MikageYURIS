@@ -24,7 +24,6 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -53,6 +52,13 @@ public final class MainActivity extends Activity
         implements android.view.TextureView.SurfaceTextureListener {
     static final String TAG = "yu-android";
     static final String ENTRY = "SYSTEM_START";
+    /**
+     * 壳内共享首选项文件名。
+     *
+     * <p>与 {@code SetupActivity.PREFS} 同值,但**不引用配置页的 Kotlin 类**:
+     * 轻量运行时模块只编译游戏页,不把 SetupActivity/Compose 带进 APK。
+     */
+    static final String PREFS = "yu_kernel";
     /** 配置界面传入的目录/入口/字体(缺省则回落到 app 私有目录)。 */
     static final String EXTRA_GAME_DIR = "game_dir";
     static final String EXTRA_SAVE_DIR = "save_dir";
@@ -197,9 +203,6 @@ public final class MainActivity extends Activity
     private volatile String statusLine = "";
     /** 已提交给浮层的文本(节流用;只由渲染线程读写)。 */
     private String hudText = "";
-    /** 非模态警告提示的最小间隔(Toast;不阻塞游戏)。 */
-    private static final long HINT_MIN_INTERVAL_MS = 3000;
-    private long lastHintAt;
     /** 状态浮层是否启用(壳侧开关;关掉后不再调 nativeStatus)。 */
     private boolean showHud;
     /** 调试日志是否启用(壳侧开关;关掉后不写 logcat、不落 JSONL)。 */
@@ -262,6 +265,7 @@ public final class MainActivity extends Activity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        I18n.init(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         dialogPresenter = new DialogPresenter(this);
         // 输入方式必须在建 View 之前定下来:onSurfaceTextureAvailable 会用
@@ -467,7 +471,7 @@ public final class MainActivity extends Activity
         spinnerParams.bottomMargin = dp(32);
         bootOverlay.addView(bootSpinner, spinnerParams);
         bootLabel = new TextView(this);
-        bootLabel.setText("正在启动…");
+        bootLabel.setText(I18n.t("正在启动…"));
         bootLabel.setTextColor(Color.WHITE);
         bootLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
         bootLabel.setGravity(Gravity.CENTER);
@@ -532,7 +536,7 @@ public final class MainActivity extends Activity
     private void resolveInitialInputMode() {
         mouseMode = getIntent().hasExtra(EXTRA_MOUSE_MODE)
                 ? getIntent().getBooleanExtra(EXTRA_MOUSE_MODE, false)
-                : getSharedPreferences(SetupActivity.PREFS, MODE_PRIVATE)
+                : getSharedPreferences(PREFS, MODE_PRIVATE)
                         .getBoolean("mouse_mode", false);
     }
 
@@ -817,7 +821,7 @@ public final class MainActivity extends Activity
         if ("wgpu".equals(backendHint) && "vulkan".equals(gpuBackendHint)
                 && isEmulator()) {
             Log.w(TAG, "模拟器 Vulkan 驱动会在 vkQueueSubmit 崩溃,已阻止");
-            statusLine = "模拟器的 Vulkan 驱动有缺陷(会崩溃),请选 GLES 或自动";
+            statusLine = I18n.t("模拟器的 Vulkan 驱动有缺陷(会崩溃),请选 GLES 或自动");
             setResultAndReturn();
             return;
         }
@@ -965,20 +969,8 @@ public final class MainActivity extends Activity
                 dialogPresenter.publish(dialogJson);
             }
 
-            // Recoverable 诊断只做非模态提示:不进 DIALOG,否则每帧资源缺失
-            // 会把游戏堵死。有错误对话框时不抢焦点,3 秒内最多提示一次。
-            if (!dialogPending) {
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastHintAt >= HINT_MIN_INTERVAL_MS) {
-                    String hint = NativeHost.nativeTakeHint();
-                    if (hint != null && !hint.isEmpty()) {
-                        lastHintAt = now;
-                        runOnUiThread(() -> Toast.makeText(
-                                this, hint, Toast.LENGTH_SHORT).show());
-                    }
-                }
-            }
-
+            // Recoverable 警告不弹给用户(2026-11-25 主人政策:只有真正的
+            // 崩溃才提示);它们只留在 logcat / 诊断日志里,不抢游戏焦点。
             int[] size = NativeHost.nativeFrameSize();
             if (size.length >= 2 && (size[0] != frameW || size[1] != frameH)) {
                 frameW = size[0];
@@ -1201,7 +1193,7 @@ public final class MainActivity extends Activity
                             // boot 阶段结束但首帧/上屏还没就绪:继续转,
                             // 避免又露出一段黑屏。
                             if (bootLabel != null) {
-                                bootLabel.setText("正在准备画面…");
+                                bootLabel.setText(I18n.t("正在准备画面…"));
                             }
                         } else {
                             String detail = progress.optString("detail", "");
@@ -1487,7 +1479,7 @@ public final class MainActivity extends Activity
                 reason = reason.substring(4).trim();
             }
             if (reason.isEmpty()) {
-                reason = "内核没有返回失败原因(可开调试日志查看 logcat)";
+                reason = I18n.t("内核没有返回失败原因(可开调试日志查看 logcat)");
             }
 
             Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1507,9 +1499,9 @@ public final class MainActivity extends Activity
             hintPaint.setTextSize(dp(13));
             hintPaint.setTextAlign(Paint.Align.CENTER);
 
-            ArrayList<String> lines = wrapByWidth("原因: " + reason, bodyPaint, maxWidth);
+            ArrayList<String> lines = wrapByWidth(I18n.t("原因: %s", reason), bodyPaint, maxWidth);
             if (lines.isEmpty()) {
-                lines.add("原因: 未知");
+                lines.add(I18n.t("原因: 未知"));
             }
             // 极长错误不把提示挤出屏幕;多余部分省略。
             if (lines.size() > 8) {
@@ -1529,7 +1521,7 @@ public final class MainActivity extends Activity
                 canvas.drawText(line, centerX, y, bodyPaint);
             }
             y += gapBeforeHint + hintPaint.getTextSize();
-            canvas.drawText("返回配置界面检查游戏目录与运行设置", centerX, y, hintPaint);
+            canvas.drawText(I18n.t("返回配置界面检查游戏目录与运行设置"), centerX, y, hintPaint);
         } finally {
             textureView.unlockCanvasAndPost(canvas);
         }

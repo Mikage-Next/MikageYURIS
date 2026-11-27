@@ -58,9 +58,9 @@ public final class NativeHost {
      * 后端)通过它取 JavaVM/Context 来建 AudioTrack;不初始化会在打开音频
      * 设备时 panic(`android context was not initialized`)。
      *
-     * @param activity 传 Activity 实例(其 Context 可拿到 AudioManager)。
+     * @param context 传 applicationContext(进程级,Activity 销毁后不悬垂)。
      */
-    public static native int nativeInitAndroidContext(android.app.Activity activity);
+    public static native int nativeInitAndroidContext(android.content.Context context);
 
     /** 本机可用字体族(换行分隔;空串 = 没有可枚举字体)。 */
     public static native String nativeListFonts();
@@ -235,14 +235,6 @@ public final class NativeHost {
      *         打开**（通常是字符不可映射 CP932、按钮越界或快照过期）。
      */
     public static native String nativeAnswerDialog(long id, int button, String text);
-
-    /**
-     * 取走最新一条**非模态提示**(Recoverable 警告);{@code null} = 没有。
-     *
-     * <p>警告不进 DIALOG 队列,否则每帧资源缺失会把游戏堵死。壳用
-     * Toast/横幅提示即可,不阻塞输入;**可从任意线程调用**。
-     */
-    public static native String nativeTakeHint();
 
     /**
      * 启动进度 JSON(壳在 UI 线程轮询,显示 spinner/阶段文案)。
