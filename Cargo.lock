@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "yuris-mobile"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "log",
