@@ -585,10 +585,9 @@ class SetupActivity : AppCompatActivity() {
         if (values.opt("show_hud") is Boolean) {
             state.showHud = values.optBoolean("show_hud", state.showHud)
         }
-        optString(values, "patch")?.takeIf {
-            it == "auto" || it == "original" || it == "gbk" ||
-                it == "big5" || it == "tunnel"
-        }?.let { state.patch = it }
+        // 与 `SettingsPrefs` / Rust `PatchKind::parse` 同一份词表;不认识的值
+        // 保留全局设置,不静默退回 `auto`。
+        SettingsPrefs.canonicalPatch(optString(values, "patch"))?.let { state.patch = it }
         optString(values, "gpu_backend")?.takeIf {
             it == "auto" || it == "gles" || it == "vulkan"
         }?.let { state.gpuBackend = it }

@@ -1552,11 +1552,13 @@ impl PipelineCache {
         upper: &wgpu::TextureView,
         src_layer_alpha: u32,
         dst_layer_alpha: u32,
+        origin: (u32, u32),
         dx: i32,
         dy: i32,
         scales: (u32, u32, u32),
     ) -> Result<wgpu::BindGroup, Diag> {
-        // 16 bytes of params, then `sc` (target, lower, upper) at offset 16.
+        // 16 bytes of params, `sc` (target, lower, upper) at offset 16, then
+        // the patch `origin` (game pixels) at offset 32.
         let uniform = [
             src_layer_alpha,
             dst_layer_alpha,
@@ -1565,6 +1567,10 @@ impl PipelineCache {
             scales.0,
             scales.1,
             scales.2,
+            0,
+            origin.0,
+            origin.1,
+            0,
             0,
         ];
         let buffer = wgpu::util::DeviceExt::create_buffer_init(

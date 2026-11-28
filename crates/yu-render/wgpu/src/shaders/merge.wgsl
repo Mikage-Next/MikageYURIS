@@ -60,6 +60,8 @@ struct MergeParams {
     dy: i32,
     // Render scales (texture pixels per game pixel): x = target, y = lower, z = upper.
     sc: vec4<u32>,
+    // Patch origin in game pixels: the output covers target pixels from here.
+    origin: vec2<i32>,
 };
 @group(0) @binding(2) var<uniform> u_merge: MergeParams;
 
@@ -82,7 +84,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let su = max(1, i32(u_merge.sc.z));
     let lower_dim = vec2<i32>(textureDimensions(t_lower)) / sl;
     let upper_dim = vec2<i32>(textureDimensions(t_upper)) / su;
-    let pp = vec2<i32>(floor(frag.xy));
+    let pp = vec2<i32>(floor(frag.xy)) + u_merge.origin * so;
     let p = pp / so;
     let sub = pp % so;
 

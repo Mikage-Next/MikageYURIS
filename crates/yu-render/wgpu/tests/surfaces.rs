@@ -11,7 +11,7 @@ use yu_backend_soft::{SoftRenderer, TextureStore};
 use yu_backend_wgpu::device::code;
 use yu_backend_wgpu::WgpuRenderer;
 use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
-use yu_gfx::{Clear, CompositorFrame, GfxConfig, GfxState, ImageFormat, ParamTable, Viewport};
+use yu_gfx::{Clear, CompositorFrame, GfxConfig, GfxState, ImageFormat, ParamTable, SizeU32, Viewport};
 use yu_rt::event::{ArgValue, Domain, VmEvent};
 use yu_rt::tables::YscmTable;
 use yu_rt::value::Value;
@@ -49,6 +49,10 @@ fn table() -> ParamTable {
                 ],
             ),
             command(
+                "CGINFO",
+                &["ID", "EXIST", "E", "A", "X", "Y", "SX", "SY", "MFILE", "NUM"],
+            ),
+            command(
                 "CGACT",
                 &[
                     "ID",
@@ -83,6 +87,7 @@ fn table() -> ParamTable {
                     "SY",
                     "TRIM",
                     "RESIZE",
+                    "MEIDO",
                 ],
             ),
             command("CGEND", &["ID"]),
@@ -1229,6 +1234,542 @@ fn glyph_atlas_is_shared_across_text_layers() {
         .parse()
         .expect("atlas 命中数");
     assert!(hits >= 1, "第二层的同字形必须命中图集: {snapshot}");
+}
+
+#[test]
+fn merge_patches_preserve_overlap_and_do_not_escape_to_a_copy() {
+    let table = table();
+    let entries = [
+        (b"bg.png".as_slice(), png_bytes_for(64, 32, Rgba([15, 45, 67, 181]))),
+        (b"red.png".as_slice(), png_bytes_for(4, 4, Rgba([210, 0, 28, 137]))),
+        (b"blue.png".as_slice(), png_bytes_for(4, 4, Rgba([0, 58, 220, 151]))),
+    ];
+    let Some(mut gpu) = renderer_or_skip(store(&entries)) else {
+        return;
+    };
+    for read in [false, true] {
+        gpu.reset();
+        let mut soft = SoftRenderer::new(store(&entries));
+        let mut gfx = state(Viewport::new(64, 32), [0, 0, 0, 255]);
+        let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+        let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+        for (id, file, alpha, visible) in [
+            (b"OUT", b"bg".as_slice(), 256, 1),
+            (b"RED", b"red", 190, 0),
+            (b"BLU", b"blue", 256, 0),
+        ] {
+            events.push(call(1, "CG", vec![
+                arg(&table, "CG", "ID", strval(id)),
+                arg(&table, "CG", "FILE", strval(file)),
+                arg(&table, "CG", "E", Value::Int(visible)),
+                arg(&table, "CG", "A", Value::Int(alpha)),
+            ]));
+        }
+        for (id, x) in [(b"RED", -2), (b"BLU", 1)] {
+            if read && x == 1 {
+                events.push(call(1, "CGACT", vec![
+                    arg(&table, "CGACT", "ID", strval(b"OUT")),
+                    arg(&table, "CGACT", "ID2", strval(b"CAP")),
+                    arg(&table, "CGACT", "COPY2", Value::Int(1)),
+                ]));
+            }
+            events.push(call(1, "CGACT", vec![
+                arg(&table, "CGACT", "ID", strval(id)),
+                arg(&table, "CGACT", "ID2", strval(b"OUT")),
+                arg(&table, "CGACT", "MERGE", Value::Int(1)),
+                arg(&table, "CGACT", "X", Value::Int(x)),
+                arg(&table, "CGACT", "Y", Value::Int(5)),
+            ]));
+        }
+        events.push(VmEvent::FrameEnd { frame: 1 });
+        gfx.consume_events(&events);
+        let frame = gfx.frame();
+        let expected = soft.render_frame(&frame);
+        let actual = gpu.render_frame(&frame).expect("gpu render");
+        assert_eq!(actual.report.skipped_ops_total, 0);
+        assert_eq!(max_channel_diff(&actual.surface, &expected.surface), 0);
+        let stats = gpu.surface_stats();
+        if read {
+            assert_eq!(stats.merge_patch_draws, 0);
+            assert_eq!(stats.merge_pixels, 2 * 64 * 32);
+        } else {
+            assert_eq!(stats.merge_patch_draws, 2);
+            assert_eq!(stats.merge_pixels, (2 + 4) * 4);
+            assert_eq!(stats.blits, 3, "copy the full base once, then two patches");
+        }
+    }
+}
+
+/// An acknowledged prefix is absent from retry frames, even when part of the
+/// unacknowledged suffix succeeded before/after a missing source.
+#[test]
+fn acknowledged_prefix_survives_partial_suffix_failure() {
+    let table = table();
+    let entries = [
+        (b"bg.png".as_slice(), png_bytes_for(64, 32, Rgba([15, 45, 67, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(4, 4, Rgba([210, 0, 28, 137]))),
+    ];
+    for failure_at in 0..3 {
+        let Some(mut gpu) = renderer_or_skip(store(&entries)) else { return };
+        let mut gfx = state(Viewport::new(64, 32), [0, 0, 0, 255]);
+        let mut full_gfx = state(Viewport::new(64, 32), [0, 0, 0, 255]);
+        let merge = |frame, source: &[u8], x| call(frame, "CGACT", vec![
+            arg(&table, "CGACT", "ID", Value::Str(source.to_vec())),
+            arg(&table, "CGACT", "ID2", Value::Str(b"OUT".to_vec())),
+            arg(&table, "CGACT", "MERGE", Value::Int(1)),
+            arg(&table, "CGACT", "X", Value::Int(x)),
+        ]);
+        let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+        for (id, file, visible) in [(b"OUT".as_slice(), b"bg".as_slice(), 1), (b"INK", b"ink", 0), (b"LATE", b"late", 0)] {
+            events.push(call(1, "CG", vec![
+                arg(&table, "CG", "ID", Value::Str(id.to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(file.to_vec())),
+                arg(&table, "CG", "E", Value::Int(visible)),
+            ]));
+        }
+        events.extend([merge(1, b"INK", 0), VmEvent::FrameEnd { frame: 1 }]);
+        gfx.consume_events(&events);
+        full_gfx.consume_events(&events);
+        let first = gpu.render_frame(&gfx.frame()).expect("acknowledged frame");
+        assert!(first.report.failed_targets.is_empty());
+        gfx.commit_baked(&first.report.failed_targets);
+        let prefix = gfx.frame().image_prefixes[&yu_gfx::LayerId::new(b":/W0/OUT".to_vec())];
+        for frame_no in 2..=6 {
+            let mut events = vec![VmEvent::FrameStart { frame: frame_no }];
+            if frame_no == 2 {
+                let mut suffix = vec![merge(2, b"INK", 8), merge(2, b"INK", 9)];
+                suffix.insert(failure_at, merge(2, b"LATE", 16));
+                events.extend(suffix);
+            }
+            events.push(VmEvent::FrameEnd { frame: frame_no });
+            gfx.consume_events(&events);
+            full_gfx.consume_events(&events);
+            let mut expected = SoftRenderer::new(store(&entries));
+            if frame_no >= 5 {
+                // The same command becomes executable after the missing data arrives.
+                gpu.textures_mut().insert_rgba(b"late", 1, 1, vec![0, 255, 0, 255]);
+                expected.textures_mut().insert_rgba(b"late", 1, 1, vec![0, 255, 0, 255]);
+            }
+            let frame = gfx.frame();
+            if frame_no < 6 {
+                assert_eq!(frame.image_prefixes[&yu_gfx::LayerId::new(b":/W0/OUT".to_vec())], prefix);
+            } else {
+                assert!(frame.passes.iter().all(|p| !matches!(p.target, yu_gfx::PassTarget::Texture(_))));
+            }
+            let output = gpu.render_frame(&frame).expect("retry frame");
+            if frame_no < 5 {
+                assert_eq!(output.report.failed_targets, vec![b":/W0/OUT".to_vec()]);
+            } else {
+                assert!(output.report.failed_targets.is_empty());
+            }
+            assert_eq!(pixel_of(&output.surface, 0, 0), pixel_of(&first.surface, 0, 0),
+                "lost acknowledged pixels: failure position {failure_at}, frame {frame_no}");
+            assert_eq!(output.surface.rgba, expected.render_frame(&full_gfx.frame()).surface.rgba,
+                "suffix must execute once: failure position {failure_at}, frame {frame_no}");
+            gfx.commit_baked(&output.report.failed_targets);
+        }
+    }
+}
+
+#[test]
+fn merge_patch_scratch_returns_to_the_pool() {
+    let table = table();
+    let entries = [
+        (b"bg.png".as_slice(), png_bytes_for(64, 32, Rgba([15, 45, 67, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(4, 4, Rgba([210, 0, 28, 137]))),
+    ];
+    let Some(mut gpu) = renderer_or_skip(store(&entries)) else { return };
+    let mut gfx = state(Viewport::new(64, 32), [0, 0, 0, 255]);
+    let mut soft = SoftRenderer::new(store(&entries));
+    for frame_no in 1..=8 {
+        let mut events = vec![VmEvent::FrameStart { frame: frame_no }];
+        if frame_no == 1 {
+            for (id, file, visible) in [(b"OUT".as_slice(), b"bg".as_slice(), 1), (b"INK", b"ink", 0)] {
+                events.push(call(frame_no, "CG", vec![
+                    arg(&table, "CG", "ID", Value::Str(id.to_vec())),
+                    arg(&table, "CG", "FILE", Value::Str(file.to_vec())),
+                    arg(&table, "CG", "E", Value::Int(visible)),
+                ]));
+            }
+        }
+        events.push(call(frame_no, "CGACT", vec![
+            arg(&table, "CGACT", "ID", Value::Str(b"OUT".to_vec())),
+            arg(&table, "CGACT", "RECTPAINT3", Value::Int(1)),
+            arg(&table, "CGACT", "SET", Value::Int(0xFF_112233)),
+        ]));
+        for x in [0, 1] {
+            events.push(call(frame_no, "CGACT", vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"INK".to_vec())),
+                arg(&table, "CGACT", "ID2", Value::Str(b"OUT".to_vec())),
+                arg(&table, "CGACT", "MERGE", Value::Int(1)),
+                arg(&table, "CGACT", "X", Value::Int(x)),
+            ]));
+        }
+        events.push(VmEvent::FrameEnd { frame: frame_no });
+        gfx.consume_events(&events);
+        let frame = gfx.frame();
+        let output = gpu.render_frame(&frame).expect("merge frame");
+        assert!(output.report.failed_targets.is_empty());
+        assert_eq!(output.surface.rgba, soft.render_frame(&frame).surface.rgba);
+        let stats = gpu.surface_stats();
+        assert_eq!(stats.merge_patch_draws, 2);
+        if frame_no >= 3 {
+            assert!(stats.created <= 1, "scratch must be reused after warmup: {stats:?}");
+            assert!(stats.reused >= 2, "clear surface and patch must return to pool: {stats:?}");
+        }
+    }
+}
+
+/// s26 pc657..680:整图复制到可复用暂存层，按字着色再 MERGE 到正文。
+#[test]
+fn reused_copy_surface_preserves_each_merge_sources_color() {
+    let table = table();
+    let entries = [
+        (b"base.png".as_slice(), png_bytes_for(6, 2, Rgba([0, 0, 0, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(1, 1, Rgba([200, 160, 120, 255]))),
+    ];
+    let mut soft = SoftRenderer::new(store(&entries));
+    let mut gpu = renderer_or_skip(store(&entries));
+    let mut gfx = state(Viewport::new(6, 2), [0, 0, 0, 255]);
+    let mut live_gfx = state(Viewport::new(6, 2), [0, 0, 0, 255]);
+    let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+    let action = |frame, source: &[u8], dest: Option<&[u8]>, name, mut args: Vec<ArgValue>| {
+        args.push(arg(&table, "CGACT", "ID", strval(source)));
+        if let Some(dest) = dest {
+            args.push(arg(&table, "CGACT", "ID2", strval(dest)));
+        }
+        args.push(arg(&table, "CGACT", name, Value::Int(1)));
+        call(frame, "CGACT", args)
+    };
+    let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+    for (id, file, visible) in [(b"OUT", b"base".as_slice(), 1), (b"SRC", b"ink", 0), (b"TMP", b"", 0), (b"ABS", b"absent", 0)] {
+        events.push(call(1, "CG", vec![
+            arg(&table, "CG", "ID", strval(id)),
+            arg(&table, "CG", "FILE", strval(file)),
+            arg(&table, "CG", "E", Value::Int(visible)),
+        ]));
+    }
+    let glyph = |frame, source, x, gain| [
+        action(frame, b"TMP", None, "RECTPAINT3", vec![arg(&table, "CGACT", "SET", Value::Int(0))]),
+        action(frame, source, Some(b"TMP"), "COPY2", vec![]),
+        action(frame, b"TMP", None, "MEIDO", vec![arg(&table, "CGACT", "SET", Value::Int(gain))]),
+        action(frame, b"TMP", Some(b"OUT"), "MERGE", vec![arg(&table, "CGACT", "X", Value::Int(x))]),
+    ];
+    events.extend(glyph(1, b"SRC", 0, 0x408040));
+    // Neither a missing asset nor an undeclared source may reuse earlier ink.
+    events.extend(glyph(1, b"ABS", 1, 0x804080));
+    events.extend(glyph(1, b"SRC", 2, 0x804080));
+    events.extend(glyph(1, b"UNDECLARED", 3, 0x804080));
+    // 命令时刻没有源；同帧后来创建并填充同名层，也不能给旧快照补像素。
+    events.push(call(1, "CG", vec![
+        arg(&table, "CG", "ID", strval(b"UNDECLARED")),
+        arg(&table, "CG", "FILE", strval(b"")),
+        arg(&table, "CG", "E", Value::Int(0)),
+    ]));
+    events.push(action(1, b"UNDECLARED", None, "RECTPAINT3", vec![
+        arg(&table, "CGACT", "SET", Value::Int(0xFF_FF0000)),
+    ]));
+    events.push(VmEvent::FrameEnd { frame: 1 });
+    gfx.consume_events(&events);
+    live_gfx.consume_events(&events);
+    let check = |output: &yu_backend_soft::Surface, last| {
+        assert_eq!(pixel_of(output, 0, 0), [100, 160, 60, 255], "first stamp lost its tint");
+        assert_eq!(pixel_of(output, 1, 0), [0, 0, 0, 255], "missing stamp must remain transparent");
+        assert_eq!(pixel_of(output, 2, 0), [200, 80, 120, 255], "second stamp lost its tint");
+        assert_eq!(pixel_of(output, 3, 0), [0, 0, 0, 255], "undeclared source must remain transparent");
+        assert_eq!(pixel_of(output, 4, 0), last);
+    };
+    for frame in 1..=3 {
+        let last = if frame == 1 { [0, 0, 0, 255] } else { [0, 160, 120, 255] };
+        if frame > 1 {
+            let mut events = vec![VmEvent::FrameStart { frame }];
+            if frame == 2 {
+                events.extend(glyph(frame, b"SRC", 4, 0x008080));
+            }
+            events.push(VmEvent::FrameEnd { frame });
+            gfx.consume_events(&events);
+            live_gfx.consume_events(&events);
+        }
+        let full = gfx.frame();
+        check(&soft.render_frame(&full).surface, last);
+        if let Some(gpu) = gpu.as_mut() {
+            let incremental = live_gfx.frame();
+            let texture_ops = |frame: &CompositorFrame| {
+                frame.passes.iter().filter_map(|p| {
+                    matches!(p.target, yu_gfx::PassTarget::Texture(_)).then_some(p.ops.len())
+                }).sum::<usize>()
+            };
+            if frame == 2 {
+                // 同一数据流现在在 MERGE 处降级成文本图像字形(整图复制的
+                // 尺寸未知时按资产自然尺寸):纹理 pass 只剩当前链的
+                // `COPY2 + MEIDO`,更早的链在重绑时被回收。
+                assert!(
+                    texture_ops(&full) >= 2,
+                    "full replay should include the live chain"
+                );
+                assert_eq!(
+                    texture_ops(&incremental),
+                    2,
+                    "one COPY2 + MEIDO; MERGE lowered to a text image draw"
+                );
+            } else if frame == 3 {
+                assert_eq!(texture_ops(&incremental), 0, "idle must not replay old stamps");
+            }
+            let output = gpu.render_frame(&incremental).expect("gpu render");
+            assert!(output.report.failed_targets.is_empty(), "{:?}", output.report.failed_targets);
+            check(&output.surface, last);
+            live_gfx.commit_baked(&output.report.failed_targets);
+        }
+    }
+}
+
+#[test]
+fn scratch_file_reset_does_not_undo_finished_glyph_merges() {
+    let table = table();
+    let entries = [
+        (b"base.png".as_slice(), png_bytes_for(4, 2, Rgba([0, 0, 0, 255]))),
+        (b"next.png".as_slice(), png_bytes_for(4, 2, Rgba([0, 0, 0, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(1, 1, Rgba([200, 160, 120, 255]))),
+    ];
+    let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+    let cg = |frame, id: &[u8], file: &[u8], visible| {
+        call(frame, "CG", vec![
+            arg(&table, "CG", "ID", strval(id)),
+            arg(&table, "CG", "FILE", strval(file)),
+            arg(&table, "CG", "E", Value::Int(visible)),
+        ])
+    };
+    let action = |frame, source: &[u8], dest: Option<&[u8]>, name, mut args: Vec<ArgValue>| {
+        args.push(arg(&table, "CGACT", "ID", strval(source)));
+        if let Some(dest) = dest {
+            args.push(arg(&table, "CGACT", "ID2", strval(dest)));
+        }
+        args.push(arg(&table, "CGACT", name, Value::Int(1)));
+        call(frame, "CGACT", args)
+    };
+    let glyph = |frame, source, x, y, gain| [
+        cg(frame, b"TMP", b"", 0),
+        action(frame, source, Some(b"TMP"), "COPY2", vec![]),
+        action(frame, b"TMP", None, "MEIDO", vec![arg(&table, "CGACT", "SET", Value::Int(gain))]),
+        action(frame, b"TMP", Some(b"OUT"), "MERGE", vec![
+            arg(&table, "CGACT", "X", Value::Int(x)),
+            arg(&table, "CGACT", "Y", Value::Int(y)),
+        ]),
+    ];
+    let mut gpu = renderer_or_skip(store(&entries));
+    let stamps = [
+        (b"SRC".as_slice(), 0, 0, 0x408040, [100, 160, 60, 255]),
+        (b"SRC".as_slice(), 2, 0, 0x804080, [200, 80, 120, 255]),
+        (b"MISSING".as_slice(), 1, 1, 0x808080, [0, 0, 0, 255]),
+        (b"SRC".as_slice(), 3, 1, 0x008080, [0, 160, 120, 255]),
+    ];
+    for batch in [true, false] {
+        let mut soft = SoftRenderer::new(store(&entries));
+        let mut gfx = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+        let mut live = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+        // 真实引擎在 `CG[FILE]` 时注入资产尺寸;补上它,`_fnttmp` 形态的
+        // 「整图复制 → MEIDO → MERGE」才按数据流降级成文本图像字形
+        // (`derive_glyph_chain`),MERGE 不再作为独立纹理 pass 执行。
+        let ink_size = SizeU32 { width: 1, height: 1 };
+        gfx.set_asset_size(b"ink", ink_size);
+        live.set_asset_size(b"ink", ink_size);
+        let ink_frames = if batch { 1 } else { stamps.len() as u64 };
+        let check = |surface: &yu_backend_soft::Surface, visible_stamps| {
+            for (i, &(_, x, y, _, rgba)) in stamps.iter().enumerate() {
+                let expected = if i < visible_stamps { rgba } else { [0, 0, 0, 255] };
+                assert_eq!(pixel_of(surface, x as u32, y as u32), expected, "batch={batch}: glyph {i} at {x},{y}");
+            }
+        };
+        for frame in 1..=ink_frames + 2 {
+            let mut events = vec![VmEvent::FrameStart { frame }];
+            if frame == 1 {
+                events.extend([cg(frame, b"OUT", b"base", 1), cg(frame, b"SRC", b"ink", 0)]);
+            }
+            let visible_stamps = if frame <= ink_frames {
+                let (start, end) = if batch { (0, stamps.len()) } else { (frame as usize - 1, frame as usize) };
+                for &(source, x, y, gain, _) in &stamps[start..end] {
+                    events.extend(glyph(frame, source, x, y, gain));
+                }
+                end
+            } else if frame == ink_frames + 1 {
+                events.push(cg(frame, b"TMP", b"", 0));
+                stamps.len()
+            } else {
+                events.push(cg(frame, b"OUT", b"next", 1));
+                0
+            };
+            events.push(VmEvent::FrameEnd { frame });
+            gfx.consume_events(&events);
+            live.consume_events(&events);
+            check(&soft.render_frame(&gfx.frame()).surface, visible_stamps);
+            if let Some(gpu) = gpu.as_mut() {
+                let output = gpu.render_frame(&live.frame()).expect("gpu render");
+                assert!(output.report.failed_targets.is_empty(), "{:?}", output.report.failed_targets);
+                check(&output.surface, visible_stamps);
+                live.commit_baked(&output.report.failed_targets);
+            }
+        }
+    }
+}
+
+/// `COPY2` 作为旧快照的**唯一**读者时,着色前缀必须留到那次复制之后。
+///
+/// 序列:`COPY2 SRC→TMP` → `MEIDO TMP` → `COPY2 TMP→OUT` → `CG[TMP FILE=""]`。
+/// 旧实现只统计跨层图像读者,`MEIDO` 被换图清掉,`OUT` 读到未着色墨水。
+#[test]
+fn copy_only_reader_keeps_tinted_prefix() {
+    let table = table();
+    let entries = [
+        (b"base.png".as_slice(), png_bytes_for(4, 2, Rgba([0, 0, 0, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(1, 1, Rgba([200, 160, 120, 255]))),
+    ];
+    let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+    let cg = |frame, id: &[u8], file: &[u8], visible| {
+        call(frame, "CG", vec![
+            arg(&table, "CG", "ID", strval(id)),
+            arg(&table, "CG", "FILE", strval(file)),
+            arg(&table, "CG", "E", Value::Int(visible)),
+        ])
+    };
+    let action = |frame, source: &[u8], dest: Option<&[u8]>, name, mut args: Vec<ArgValue>| {
+        args.push(arg(&table, "CGACT", "ID", strval(source)));
+        if let Some(dest) = dest {
+            args.push(arg(&table, "CGACT", "ID2", strval(dest)));
+        }
+        args.push(arg(&table, "CGACT", name, Value::Int(1)));
+        call(frame, "CGACT", args)
+    };
+    let mut gpu = renderer_or_skip(store(&entries));
+    let mut soft = SoftRenderer::new(store(&entries));
+    let mut gfx = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+    let mut live = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+    let events = [
+        VmEvent::FrameStart { frame: 1 },
+        cg(1, b"OUT", b"base", 1),
+        cg(1, b"SRC", b"ink", 0),
+        cg(1, b"TMP", b"", 0),
+        action(1, b"SRC", Some(b"TMP"), "COPY2", vec![]),
+        action(1, b"TMP", None, "MEIDO", vec![arg(&table, "CGACT", "SET", Value::Int(0x408040))]),
+        action(1, b"TMP", Some(b"OUT"), "COPY2", vec![]),
+        cg(1, b"TMP", b"", 0),
+        VmEvent::FrameEnd { frame: 1 },
+    ];
+    gfx.consume_events(&events);
+    live.consume_events(&events);
+    let expected = [100, 160, 60, 255];
+    assert_eq!(pixel_of(&soft.render_frame(&gfx.frame()).surface, 0, 0), expected, "soft");
+    if let Some(gpu) = gpu.as_mut() {
+        let output = gpu.render_frame(&live.frame()).expect("gpu render");
+        assert_eq!(pixel_of(&output.surface, 0, 0), expected, "gpu");
+    }
+}
+
+/// 暂存层在换图后**自己可见**:旧快照的着色结果只能给命令时刻读者,
+/// 不能被最终合成按层号画到屏幕上。`OUT` 保留着色,`TMP` 只显示新图。
+#[test]
+fn visible_scratch_rebind_does_not_draw_stale_merge_source() {
+    let table = table();
+    let entries = [
+        (b"base.png".as_slice(), png_bytes_for(4, 2, Rgba([0, 0, 0, 255]))),
+        (b"ink.png".as_slice(), png_bytes_for(1, 1, Rgba([200, 160, 120, 255]))),
+        (b"green.png".as_slice(), png_bytes_for(1, 1, Rgba([0, 255, 0, 255]))),
+    ];
+    let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+    let cg = |frame, id: &[u8], file: &[u8], visible| {
+        call(frame, "CG", vec![
+            arg(&table, "CG", "ID", strval(id)),
+            arg(&table, "CG", "FILE", strval(file)),
+            arg(&table, "CG", "E", Value::Int(visible)),
+        ])
+    };
+    let action = |frame, source: &[u8], dest: Option<&[u8]>, name, mut args: Vec<ArgValue>| {
+        args.push(arg(&table, "CGACT", "ID", strval(source)));
+        if let Some(dest) = dest {
+            args.push(arg(&table, "CGACT", "ID2", strval(dest)));
+        }
+        args.push(arg(&table, "CGACT", name, Value::Int(1)));
+        call(frame, "CGACT", args)
+    };
+    let mut gpu = renderer_or_skip(store(&entries));
+    let mut soft = SoftRenderer::new(store(&entries));
+    let mut gfx = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+    let mut live = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+    let events = [
+        VmEvent::FrameStart { frame: 1 },
+        cg(1, b"OUT", b"base", 1),
+        cg(1, b"SRC", b"ink", 0),
+        cg(1, b"TMP", b"", 0),
+        action(1, b"SRC", Some(b"TMP"), "COPY2", vec![]),
+        action(1, b"TMP", None, "MEIDO", vec![arg(&table, "CGACT", "SET", Value::Int(0x408040))]),
+        action(1, b"TMP", Some(b"OUT"), "MERGE", vec![
+            arg(&table, "CGACT", "X", Value::Int(2)),
+            arg(&table, "CGACT", "Y", Value::Int(0)),
+        ]),
+        // 暂存层换新图并可见:旧着色不能跟着层号露出来。
+        cg(1, b"TMP", b"green", 1),
+        VmEvent::FrameEnd { frame: 1 },
+    ];
+    gfx.consume_events(&events);
+    live.consume_events(&events);
+    let tinted = [100, 160, 60, 255];
+    let green = [0, 255, 0, 255];
+    let check = |surface: &yu_backend_soft::Surface| {
+        assert_eq!(pixel_of(surface, 0, 0), green, "TMP 必须只显示新图");
+        assert_eq!(pixel_of(surface, 2, 0), tinted, "OUT 必须保留着色合并");
+    };
+    check(&soft.render_frame(&gfx.frame()).surface);
+    if let Some(gpu) = gpu.as_mut() {
+        let output = gpu.render_frame(&live.frame()).expect("gpu render");
+        assert!(output.report.failed_targets.is_empty(), "{:?}", output.report.failed_targets);
+        check(&output.surface);
+        live.commit_baked(&output.report.failed_targets);
+        // 确认后的空闲帧:命中的内容不能回退成旧快照。
+        live.consume_events(&[VmEvent::FrameStart { frame: 2 }, VmEvent::FrameEnd { frame: 2 }]);
+        let idle = gpu.render_frame(&live.frame()).expect("gpu idle render");
+        check(&idle.surface);
+    }
+}
+
+/// 缺源全图 `COPY2` 不能把已清空目标改成 1×1 表面:
+/// 透明像素不变,但矩形与后续 `MERGE` 范围必须沿用目标原有尺寸。
+#[test]
+fn missing_source_copy_keeps_destination_size() {
+    let table = table();
+    let mut gfx = state(Viewport::new(4, 2), [0, 0, 0, 255]);
+    let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+    let events = [
+        VmEvent::FrameStart { frame: 1 },
+        call(1, "CG", vec![
+            arg(&table, "CG", "ID", strval(b"DST")),
+            arg(&table, "CG", "FILE", strval(b"base")),
+            arg(&table, "CG", "SX", Value::Int(4)),
+            arg(&table, "CG", "SY", Value::Int(2)),
+            arg(&table, "CG", "E", Value::Int(1)),
+        ]),
+        call(1, "CGACT", vec![
+            arg(&table, "CGACT", "ID", strval(b"DST")),
+            arg(&table, "CGACT", "RECTPAINT3", Value::Int(1)),
+            arg(&table, "CGACT", "SET", Value::Int(0)),
+        ]),
+        call(1, "CGACT", vec![
+            arg(&table, "CGACT", "ID", strval(b"ABSENT")),
+            arg(&table, "CGACT", "ID2", strval(b"DST")),
+            arg(&table, "CGACT", "COPY2", Value::Int(1)),
+        ]),
+        VmEvent::FrameEnd { frame: 1 },
+    ];
+    gfx.consume_events(&events);
+    let size = |flag: &str| {
+        gfx.query_info("CGINFO", &[
+            arg(&table, "CGINFO", "ID", strval(b"DST")),
+            arg(&table, "CGINFO", flag, Value::Int(1)),
+        ])
+        .expect("size query")
+        .as_int()
+        .expect("integer")
+    };
+    assert_eq!(size("SX"), 4, "缺源复制后宽度必须沿用目标原尺寸");
+    assert_eq!(size("SY"), 2, "缺源复制后高度必须沿用目标原尺寸");
 }
 
 /// 60 帧多场景序列:换差分(COPY)/过渡(TRANSITION)/MERGE/缩放/文本,
@@ -3190,4 +3731,55 @@ fn resize_empty_layer_uses_command_base_on_gpu() {
         (3, 1),
         "RESIZE 回放不得重复叠加增量"
     );
+}
+
+/// Render scale 2 must give the same game-size picture as scale 1 for
+/// batched MERGE patches, and still take the patch path.
+#[test]
+fn merge_patches_match_across_render_scales() {
+    let table = table();
+    let entries = [
+        (b"bg.png".as_slice(), png_bytes_for(64, 32, Rgba([15, 45, 67, 181]))),
+        (b"red.png".as_slice(), png_bytes_for(4, 4, Rgba([210, 0, 28, 137]))),
+        (b"blue.png".as_slice(), png_bytes_for(4, 4, Rgba([0, 58, 220, 151]))),
+    ];
+    let mut outputs = Vec::new();
+    for scale in [1, 2] {
+        let Some(mut gpu) = renderer_or_skip(store(&entries)) else {
+            return;
+        };
+        gpu.set_render_scale(scale);
+        let mut gfx = state(Viewport::new(64, 32), [0, 0, 0, 255]);
+        let strval = |bytes: &[u8]| Value::Str(bytes.to_vec());
+        let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+        for (id, file, alpha, visible) in [
+            (b"OUT", b"bg".as_slice(), 256, 1),
+            (b"RED", b"red", 190, 0),
+            (b"BLU", b"blue", 256, 0),
+        ] {
+            events.push(call(1, "CG", vec![
+                arg(&table, "CG", "ID", strval(id)),
+                arg(&table, "CG", "FILE", strval(file)),
+                arg(&table, "CG", "E", Value::Int(visible)),
+                arg(&table, "CG", "A", Value::Int(alpha)),
+            ]));
+        }
+        for (id, x) in [(b"RED", -2), (b"BLU", 1)] {
+            events.push(call(1, "CGACT", vec![
+                arg(&table, "CGACT", "ID", strval(id)),
+                arg(&table, "CGACT", "ID2", strval(b"OUT")),
+                arg(&table, "CGACT", "MERGE", Value::Int(1)),
+                arg(&table, "CGACT", "X", Value::Int(x)),
+                arg(&table, "CGACT", "Y", Value::Int(5)),
+            ]));
+        }
+        events.push(VmEvent::FrameEnd { frame: 1 });
+        gfx.consume_events(&events);
+        let frame = gfx.frame();
+        let actual = gpu.render_frame(&frame).expect("gpu render");
+        assert_eq!(actual.report.skipped_ops_total, 0, "scale {scale}");
+        assert_eq!(gpu.surface_stats().merge_patch_draws, 2, "scale {scale}");
+        outputs.push(actual.surface);
+    }
+    assert_eq!(max_channel_diff(&outputs[0], &outputs[1]), 0);
 }

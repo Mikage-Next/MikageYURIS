@@ -54,6 +54,19 @@ yu-trace: vfs/vm/frame 边界录制、回放、跨 producer diff
   (`yu-vfs` 取字节 + `frame.image_probe_order` + image 解码 + 缓存)。
 - 文字链路: `yu-font` 已独立完成,尚未桥接进 `yu-gfx`/后端(DIV-GFX-012)。
 
+## 成果 REL-TY-CUT (2026-11-27) · 删除 Tyranor 轻量模块并从发布中移除
+
+- **删除**:`android/runtime` 整个独立 Gradle 模块(含 `TyranorRuntimeActivity`、
+  清单、图标与 `tyranor_runtime.json`)、`settings.gradle.kts` 的
+  `include(":runtime")`、`tools/android/build.sh` 的 `tyranor-module` 渠道;
+  `android/README.md` 同步去掉轻量模块的构建/安装说明。
+- **发布**:`release.yml` 删除 "Build Tyranor-Next runtime module APK" 步骤,
+  "Stage assets" 不再拷 `yu-ris-runtime-release-*.apk`;`docs/release.md`
+  删掉两个模块产物条目,并注明模块已删除。
+- **保留**:旧整套壳渠道(`:app` 的 `-PyurisChannel=tyranor`)与协议入口
+  (`SetupActivity`)未动。
+- **验证**:按主人指示本次不构建、不发版;只静态核对构建入口与文档。
+
 ## 成果 SND-LAYER-TREE (2026-10-29) · 游戏设置音量链对齐:声音层路径树 + 祖先音量继承
 
 ### 目标与证据
@@ -18467,3 +18480,462 @@ python .agents/skills/yuris-translation/scripts/validate_translate.py   target/t
     帮助页同步切换;全局设置「跟随系统 · English」回落实测通过。
 - **未执行**:未在 arm64 真机复测;Português / Русский 等长文案只做词条与
   构建校验,未逐屏截图。
+
+## 成果 GFX-GLYPH-COPY-REPLAY (2026-11-27) · 保留逐字 `COPY2` 着色后的合并像素
+
+- **实机证据**:`<game-sv>` `YU_GFX_CMD_TRACE` f177 s26 pc657..680。
+  西文沿 `COPY2(整图) → MEIDO → MERGE` 写正文;截图所示已读行每字填色
+  同为 `0x34307C`,自动布局和 `CGACT[TEXT]` 绘制项计数为 0。与官方
+  `FUN_0042f809` 即时表面语义对照,颜色不应只留在最后一次暂存层写入。
+- **改动**:暂存层重做复制时只保留被后续图像命令读取的旧快照加工前缀;
+  Soft/WGPU 用命令时刻快照身份匹配已重放像素,不回退到旧快照的未着色基图。
+  不改中文裁格字形快路径、不按作品或版本分流。另修复同层自动布局缓存漏掉
+  手动绘制项,并按 `0x404c60` 恢复传统编码自动文本的完整 `SX` 折行阈值。
+- **反证**:`cargo test --offline -p yu-backend-wgpu --test surfaces
+  reused_copy_surface_preserves_each_merge_sources_color -- --nocapture`:
+  修前 `FAILED`,首字 RGBA `[200,160,120,255]` ≠ `[100,160,60,255]`;
+  修后 `1 passed; 0 failed`,检查同帧复用、下一帧追加和重放。混合布局测试
+  修前首字 alpha `0` ≠ `128`;传统编码折行测试修前第三字 `(16,0)`
+  ≠ `(0,16)`;两项修后均通过。
+- **回归**:`cargo test --offline -p yu-gfx -p yu-render-core -p yu-backend-soft
+  -p yu-backend-wgpu -p yu-rt -p yu-engine -p yu-format -- --nocapture`
+  返回 0;62 个套件,汇总 `1031 passed; 0 failed; 10 ignored`,含 17 条显式
+  语料/不变量条件跳过记录。ERIS 封包、SDK 语料按现有夹具配置运行。
+- **台账与残余**:`DIV-GFX-098`;未读首段是否全部恢复、已读填充/描边像素及
+  语言菜单仍需 Release 实机复测;不将通用文字命令序或空格源缺失记作已对齐。
+
+## 成果 GFX-IMAGE-SURFACE-PREFIX (2026-11-27) · 逐字合并续写已确认的表面
+
+- **根因**:`s26 pc658/664 → pc665/678 → pc670/680`。桌面在每帧成功渲染
+  后调用 `commit_baked`,gfx 只发新增图像命令;WGPU 把后缀误判为完整链的
+  结构变化,清掉正文层常驻像素,导致新字出现时前字消失。复用暂存层的旧
+  `MEIDO` 同时把自己的旧快照误当作活引用,即使该字已写进正文仍会重放。
+- **修正**:帧契约显式带已确认前缀终点;WGPU 持有同一终点时从其后续写。
+  只为未执行读者保留本帧旧快照的加工;Soft 不接收仅供常驻表面的增量,
+  继续按全链回放。未改字库、字形颜色、混合公式或作品分流。
+- **反证**:`cargo test --offline -p yu-backend-wgpu --test surfaces
+  reused_copy_surface_preserves_each_merge_sources_color -- --nocapture`:
+  加入桌面 `commit_baked` 后修前首字 RGBA `[0,0,0,255]`,预期
+  `[100,160,60,255]`;修后 `1 passed; 0 failed`。新增一字只发 3 个
+  纹理操作(`COPY2/MEIDO/MERGE`),真实空闲下一帧发 0 个,像素仍相同。
+- **回归**:`cargo test --offline -p yu-gfx -p yu-backend-soft
+  -p yu-backend-wgpu -p yu-engine -- --nocapture` 返回 0;
+  39 个套件,`525 passed; 0 failed; 3 ignored`,3 条缺语料显式跳过。
+- **台账**:`DIV-GFX-098`;真实样本剩余毫秒耗时用 Release `--frame-stats`
+  定量,不把合成回归的工作量计数当作实机耗时。
+
+## 成果 GFX-BLANK-COPY2 (2026-11-27) · 已清空暂存层的缺源复制不阻塞回放确认
+
+- **实机**:`<game-sv>` trace f925 清正文一次,f926–939 追加 119 次字形且无
+  正文重置,其中 20 次引用未创建的 `.sp` 源层。`s26 pc508/509` 把空格
+  映射到 `sp`,`pc657/663` 清空暂存层,随后 `pc658/664` 整图 `COPY2`。
+  官方 `CG[FILE]` 缺资源无像素(DIV-GFX-080);`0x42f809`、`0x43b33c`
+  确认合并按命令时刻表面执行,本缺源链无独立手册页。
+- **测量**:Release 原始 `frame-stats.csv` 共 3798 帧。低 pass 组渲染
+  P50 1.028 ms;≥300 surface pass 组 461 帧,渲染 P50 11.044 ms/P95
+  18.819 ms,图像规划 P50 4.009 ms、GPU 读回 P50 5.842 ms、文字阶段
+  P50 0.001 ms。慢帧 engine 3872 纹理 pass 630 个,其中正文与暂存层
+  620 个,91 个操作跳过;`skip_top` 含 `copy:asset.missing`。
+- **改动**:明确全透明清空后,整图 `COPY2` 的未创建源/确实缺失的资产
+  形成可完成的透明快照,使后续有效合并仍可被确认。保留缺资产证据,不把
+  解码/设备/快照错误归为空白;不改裁格、手动字体或脚本分支。
+- **反证**:`cargo test --offline -p yu-backend-wgpu --test surfaces
+  reused_copy_surface_preserves_each_merge_sources_color -- --nocapture`:
+  关规则 `FAILED`,首字 `[0,0,0,255]` ≠ `[100,160,60,255]`;恢复后
+  `1 passed`。扩展夹具覆盖缺资产、未建源、跨帧追加和空闲零纹理操作。
+- **回归**:`cargo test --offline -p yu-gfx -p yu-backend-soft
+  -p yu-backend-wgpu -p yu-engine -- --nocapture`:39 个套件,
+  `525 passed; 0 failed; 3 ignored`,3 条缺语料显式跳过。
+- **台账**:`DIV-GFX-098`。主人实机确认前缀消失已修;推进时仍有单帧尖峰。
+
+## 成果 WGPU-MERGE-PATCH (2026-11-27) · 批量小矩形 MERGE 不再逐字写全幅
+
+- **基线**:缺源修复后 Release 4263 帧,渲染 P95 2.007 ms;较修前
+  3798 帧的 11.728 ms 下降。≥300 个 surface pass 的帧从 461 降到 43,
+  但推进时仍会一次提交大量实际新写入。engine f3162 有 749 个 surface
+  pass;脚本 tick 26.791 ms、渲染 32.631 ms。`readback_ms` 包含队列提交,
+  不等于 GPU 传输耗时。另有 tick 主导帧,如 f2611 tick 99.956 ms、渲染
+  4.833 ms,本项不改脚本时序。
+- **实现**:遵守 `MERGE` 求交锚点 `0x43b33c / 0x43b518`。仅在没有中途读者
+  的批量小矩形目标上,每个表面版本初次复制全幅,之后沿命令序用同一整数
+  着色器只画交集并贴回私有表面。中途 COPY/组合快照/跨层读取仍走旧路径;
+  `MERGE2` 和字形内容不改。
+- **验证**:`cargo test --offline -p yu-backend-wgpu --test surfaces
+  merge_patches_preserve_overlap_and_do_not_escape_to_a_copy -- --nocapture`
+  返回 0;半透明重叠、负坐标裁剪与 Soft 逐像素相同。两次 MERGE 着色面积
+  局部 24 vs 全幅 4096,仅一次基面复制 + 两次裁剪回贴;插入中途 COPY2
+  确认回到全幅路径。缺源与逐字追加用例仍通过。
+- **回归**:`cargo test --offline -p yu-gfx -p yu-backend-soft
+  -p yu-backend-wgpu -p yu-engine -- --nocapture`:39 个套件,
+  `526 passed; 0 failed; 3 ignored`,3 条缺语料显式跳过。
+- **边界**:面积不是实际毫秒;优化后同场景 Release 耗时仍需对拍。
+
+## 成果 REVIEW-FIX-2026-11-27 (2026-11-27) · 复核旧审查结论并修复可复现项
+
+- **已证实并修复**:
+  - 缺源 COPY2 凭空建层:源 ID 与父组被写进层表,`CGINFO[EXIST]` 由 0
+    变 1 且永不清除;实测同层清空后又写文字/又复制会被误判为空白。
+    现在缺源不建层,只在“最近一次全透明写之后无复制、无文字”的整图
+    COPY2 上冻结 `Some(TextureRef::None)` 并在 Soft/WGPU 按 1×1 透明
+    完成;其余缺源保持失败重试。
+  - 确认点重试:上一帧后缀部分失败时后端推进了表面而 gfx 仍持旧确认点,
+    下一帧清表重建会丢已确认像素。现在只为 `failed_targets` 保留一份确认
+    点纹理,成功即释放;Soft 先解析上层再取走下层,失败命令不再丢弃已合成面。
+  - 传统编码步进:复核确认 `unit_len_at`/折叠/标志/DSL 扫描按严格解码会
+    改变 CP932/GBK/Big5 的孤立/非法前导与 `！？` 错位语义;已恢复
+    前导表/标志步进,仅 UTF-8 用变长宽度。
+- **反证**:`cargo test -p yu-gfx --test copy_missing` 修前 3 项全红
+  (凭空建层、改写原目标、清空后写字仍判空白);修后 3 项全绿。
+  `cargo test -p yu-backend-wgpu --test surfaces` 修前 2 项红
+  (acknowledged prefix 丢像素、merge scratch 不复用),修后 40 项全绿。
+  `cargo test -p yu-rt --lib` 新增加固用例覆盖折叠/标志/`！？`/DSL/路径。
+- **回归**:`cargo test --offline -p yu-gfx -p yu-render-core
+  -p yu-backend-soft -p yu-backend-wgpu -p yu-rt -p yu-engine -p yu-format
+  -- --nocapture`:63 个套件,`1057 passed; 0 failed; 10 ignored`,
+  17 条缺语料/不变量条件显式跳过。
+- **保持 open(未改)**:动作型文字保留仍是显示近似(滤镜不改延迟文字、
+  合并重叠区顺序),已补 `DIV-GFX-076 §7.5` 勘误;UTF-8 字面量自证仍是
+  启发式,存在理论上跨编码歧义;缺源“无像素”仍是推断而非官方 trace。
+
+## 成果 UTF8-PARAM-SURFACE (2026-11-27) · 跨平台文本编码参数补齐 utf8
+
+- **背景**:`6441e43` 已落地 `Codec::Utf8`、`--patch utf8` 与字面量自证识别,
+  但参数面仍有缺口:Android `SettingsPrefs.validatePatch` 把 `utf8` 判非法并
+  回退 `auto`,设置/帮助页与 `run-config.json` 文档只列四条路线;
+  `--patch utf8 --translate` 还会在装载期把所有非 ASCII 译文判成不可编码
+  (`Codec::encode_char` 对 UTF-8 恒 `None`),UTF-8 路线实际无法用运行时翻译。
+- **改动**:
+  - `translation.rs`:UTF-8 目标 codec 直接写 `text.as_bytes()`,跳过隧道分配与
+    不可编码预检;错误提示补 UTF-8 路线。新增
+    `translation::tests::utf8_encoding_writes_bytes_without_tunnel`(含 4 字节
+    emoji)。
+  - Android 宿主:`validatePatch` 接受 `utf8`/`utf-8` 并归一为 `utf8`;Tyranor
+    外部会话的 `patch` 同;设置页与全局设置对话框、`patchLabel`、帮助页增加
+    「UTF-8(本地化)」;9 个 i18n 词条文件同步标签与说明。
+  - 参数文档:README 中英、`android/README.md`、`crates/yu-cli/README.md`、
+    `crates/yu-engine/README.md`、`docs/cross-platform.md`、
+    `docs/translation-workflow.md`、`docs/architecture.md`、`DIV-AND-005`
+    统一为 `auto|original|gbk|big5|utf8|tunnel`;
+    翻译校验脚本 `--codec` 词表加 `utf8`。
+- **验证**:
+  - `cargo test --offline -p yu-engine -p yu-host-android`(TMP 指到可写目录):
+    yu-engine lib `91 passed; 0 failed`,host-android lib `27 passed; 0 failed`,
+    其余集成套件全部 `ok`;新增用例与扩充后的
+    `run_config_patch_matches_cli_value_set` 均通过。
+  - `gradle :app:compileDebugKotlin --offline --no-daemon`:`BUILD SUCCESSFUL`。
+  - 9 个 `android/app/src/main/assets/i18n/*.json` 用 Python `json.load` 解析,
+    每份 186 键,新标签/帮助键齐全。
+- **边界**:未在真机跑 UTF-8 本地化游戏的运行时翻译;`Auto` 的 UTF-8 字面量
+  判定沿用 `patch.rs` 现有启发式,本项只补参数面与翻译编码。
+
+## 成果 CODEC-CP949 (2026-11-27) · 新增 CP949 韩文编码与跨平台选择
+
+- **背景**:此前文本路线只有 CP932/GBK/Big5/UTF-8;韩文化补丁或韩文本地化版
+  整包是 CP949(UHC) 时无法选择,只能按错误 codec 解码成乱码。
+- **码表**:`gen_tables.py` 增 code page 949 → `table_cp949.rs`(数据源 =
+  本机 Windows kernel32 `MultiByteToWideChar`/`WideCharToMultiByte`;单字节
+  0x80→U+0080,双字节 17,236 条,0 别名,lead `0x81..=0xFE`,
+  trail `0x41..=0x5A | 0x61..=0x7A | 0x81..=0xFE`)。
+- **接入**:`Codec::Cp949`(`ALL`/`as_str`/`from_name` 别名
+  `cp949|uhc|euc-kr|euckr|ks_c_5601-1987|kr`/decode/encode/char_len/audit);
+  `PatchKind::Cp949`(`--patch cp949`,别名 `uhc|euc-kr|euckr|kr|korean`;
+  execution/text = CP949,name = CP932);翻译装载按 CP949 直接编码。
+- **不自动识别(有意)**:CP949 与 GBK 的 256 字节 lead 表完全相同;实测部分
+  常用 GBK 中文句在 CP949 下整句合法并解出成片 Hangul,脚本统计无法可靠区分。
+  与 Big5 一样只作显式选项,`Auto` 仍只在 CP932/GBK 间裁决。
+- **宿主/UI**:Android `validatePatch`/Tyranor 接受 `cp949|uhc|euc-kr|euckr|kr`
+  并归一;设置页/全局设置/帮助页加「韩文(CP949)」;9 个 i18n 词条同步;
+  `--text-codec`/`TextCodecChoice` 接受 `cp949`。
+- **文档**:README 中英六条路线、android/README、yu-cli/yu-engine README、
+  cross-platform、translation-workflow、architecture、DIV-AND-005、
+  翻译校验脚本 `--codec` 词表。
+- **验证**:
+  - `cargo test --offline -p yu-format`:lib `83 passed` + 集成套件全 `ok`
+    (含 CP949 全表往返、韩文样本、单字节遍历、别名解析)。
+  - `cargo test --offline -p yu-engine -p yu-host-android`:yu-engine `92 passed`,
+    host-android `27 passed`(含 cp949/uhc/euc-kr 词表与
+    `patch_kind_parses_all_routes_and_aliases`)。
+  - `cargo test --offline -p yu-rt -p yu-render-core`(带 ERIS 语料 env):
+    `181 passed` 等套件全 `ok`。
+  - `gradle :app:compileDebugKotlin :app:compileDebugJavaWithJavac`:
+    `BUILD SUCCESSFUL`;9 个 i18n JSON 各 188 键,韩文标签/帮助键齐全。
+- **边界**:仓库无真实韩文游戏/补丁样本,未做进游戏验证;`Auto` 不猜 CP949;
+  码表按本机 Windows 生成并入库。
+- **后续编码评估**:官方 CRT 的 `_setmbcp` 通用路径按 `GetCPInfo` 接受任意
+  已安装 ANSI 码页(MaxCharSize 1/2),因此理论候选还有单字节页 CP874(泰)、
+  CP1250–1258(中欧/西里尔/希腊/土耳其/希伯来/阿拉伯/波罗的海/越南)与
+  CP1361 Johab;其中 CP1252 已在后续成果接入,其余因无样本暂不实现。
+  GB18030(4 字节)与 UTF-16 超出官方 1 字节 lead + 2 字节单元的文本模型,
+  不作为补丁路线;EUC-KR 已被 CP949 覆盖,EUC-JP/GB2312 分别不用于 Windows
+  YU-RIS 或已被 GBK 覆盖。
+
+## 成果 CODEC-CP1252 (2026-11-27) · 新增 CP1252 单字节编码与西欧路线
+
+- **背景**:西班牙语等西欧本地化版整包是 Windows-1252 单字节;此前只有双字节
+  路线,唯一可用的是 UTF-8(但单字节 1252 不是 UTF-8)。
+- **码表**:`gen_tables.py` 支持单字节码页(`collect` 允许无双字节矩阵,
+  新增 `render_single`);生成 `table_cp1252.rs`(kernel32 cp1252;0x80→U+20AC,
+  0x80..=0xFF 全映射 128 条,0 别名)。
+- **Codec**:新增 `SingleByteTable` 形状(无 lead/trail,`char_len_at` 恒 1);
+  `Codec::Cp1252` 接入 `ALL/as_str/from_name`(`cp1252|windows-1252|win1252`)、
+  decode/encode/audit。不把 `latin1`/`iso-8859-1` 作别名(0x80–0x9F 不同)。
+- **路线**:`PatchKind::Cp1252`(`--patch cp1252`,别名
+  `windows-1252|win1252|es|spanish`;execution/text = CP1252,name = CP932);
+  `codecs.json` script 与 `--text-codec` 同步;`Auto` 不猜(单字节重音会被
+  CP932/GBK 当双字节噪声),与 Big5/CP949 一致。
+- **宿主/UI**:Android 校验/Tyranor 接受 `cp1252|windows-1252|win1252|es|spanish`
+  并归一;设置/全局设置/帮助页加「西班牙语(CP1252)」;9 个 i18n 词条(190 键)。
+- **文档**:README 中英七条路线、android/README、yu-cli/yu-engine README、
+  cross-platform、translation-workflow、architecture、DIV-AND-005、
+  翻译校验脚本 `--codec` 词表。
+- **验证**:
+  - `cargo test --offline -p yu-format`:lib `86 passed` + 集成套件全 `ok`
+    (含 CP1252 全表、西班牙语 `¿Dónde está...? € — “cita”`、单字节遍历)。
+  - `cargo test --offline -p yu-engine --lib`:`92 passed`;
+    `-p yu-host-android --lib`:`27 passed`(含 cp1252/es 词表)。
+  - `cargo test --offline -p yu-rt -p yu-render-core`(ERIS env):全 `ok`。
+  - `gradle :app:compileDebugKotlin :app:compileDebugJavaWithJavac`:
+    `BUILD SUCCESSFUL`;9 个 i18n JSON 各 190 键。
+- **边界**:仓库无真实西班牙语游戏/补丁样本,未做进游戏验证;`Auto` 不猜;
+  Latin-1/ISO-8859-1 不作别名(0x80–0x9F 语义不同)。
+- **后续**:CP874(泰)、CP1251/1250/1253–1258 等单字节页可按同一
+  `SingleByteTable` 形状接入,等真实样本;GB18030/UTF-16 仍不作为补丁路线。
+
+## 成果 GFX-BITMAP-FILE-RESET (2026-11-27) · 重置暂存层不再丢弃已合成字形
+
+- `<v555-pc-es>` `yst00181.ybn pc7` 为 ASCII 四行；s24 `pc1179–1182`
+  的 `CG[FILE=""] → COPY2 → MEIDO → MERGE` 与前次英文样本的清屏命令不同。
+  旧帧 2190/2625 只保留正文层的末次合并。换图重绑改为保留已有跨层读者
+  所需的旧快照加工，不更改编码或脚本坐标。见 `DIV-GFX-098`。
+- `cargo test --locked -p yu-backend-wgpu --test surfaces scratch_file_reset_does_not_undo_finished_glyph_merges -- --nocapture`:
+  修前 `batch=true: glyph 0 at 0,0`，实得 `[0, 0, 0, 255]`，期望
+  `[100, 160, 60, 255]`；修后 `1 passed; 0 failed`。
+- `cargo test --locked -p yu-backend-wgpu --test surfaces -- --nocapture`:
+  `41 passed; 0 failed; 0 ignored`。
+- `cargo test --locked --no-fail-fast -p yu-format -p yu-engine -p yu-rt -p yu-render-core -p yu-gfx`:
+  按 `AGENTS.md` 指定的可写 TEMP 和语料变量，合计 `850 passed; 0 failed; 9 ignored`。
+  首次用系统 TEMP 跑 `yu-engine --test export` 有 2 条因 `os error 5` 失败，重跑通过。
+- 隔离离屏探针未过首次配置页；随后主人确认桌面版正文缺字已修复，
+  未留既读/未读/回看的逐项 trace。
+
+## 成果 GFX-SURFACE-REPLAY-BACKLOG (2026-11-27) · 图层换图的剩余回放边界挂账
+
+- `DIV-GFX-098` 残余节区分已从源码确认的非快照合成清理边界，与只待复现的
+  后续复制、同文件重绑缓存、过渡/遮罩输入风险。触发条件为新样本可复现或收到
+  用户报告后取得证据；当前不启动 LayerEpoch。
+- 仅文档变更；`git --no-optional-locks diff --check` 无输出，未重跑运行时测试。
+
+## 成果 GFX-REBIND-IDENTITY (2026-11-27) · 换图回放按纹理身份取内容
+
+- 判据收口为一条：命令输入只看 `source_texture`；活层像素只看「最后一次写
+  该层的命令 + 该层当前 `TextureRef`」。历史快照不得参与按 `LayerId` 的合成。
+- `yu-gfx`：新增 `snapshot_readers()`，把 `COPY/COPY2`、仍持有快照的活层和
+  本帧屏幕快照与图像命令放在同一张读者表里；`released` 只回收已无读者的
+  生产者。修复「`COPY2` 是唯一读者时 `MEIDO` 前缀被换图剪掉」。
+- `wgpu`：`Contents::for_layer` 要求内容基面等于活层当前纹理；最终合成、
+  过渡源、文本底图不再按层号取旧内容。修复可见暂存层换图后画出旧着色。
+- 缺源空替代：像素仍是透明 1×1，但显示矩形沿用目标原有 `SX/SY`，不再把
+  `CGINFO[SX/SY]` 与后续 `MERGE` 范围改小。
+- `cargo test --locked -p yu-backend-wgpu --test surfaces`：修前三条新用例全红
+  （`copy_only_reader_keeps_tinted_prefix`、
+  `visible_scratch_rebind_does_not_draw_stale_merge_source`、
+  `missing_source_copy_keeps_destination_size`），修后 `44 passed; 0 failed`。
+- `cargo test --locked -p yu-gfx -p yu-backend-soft`：`70 + 32 + …` 项全绿。
+- Android：`SettingsPrefs.canonicalPatch` 成为唯一词表（去空白、忽略大小写、
+  与 `PatchKind::parse` 同名别名），Tyranor 入口未知值保留全局设置；
+  `gradle :app:compileDebugKotlin` 通过。
+
+## 成果 RT-TYPE-COERCION / YMVEND-WIRE (2026-11-27) · 字符串排序按 0、YMVEND 不再误报
+
+- 类型比较:`0.481` 样本启动即 `rt.var.type compare STR 8192`(287 次,
+  `es_charname.yst pc53`)。官方 0.495 `FUN_0042894c`(`0x42894c`)把字符串
+  压栈时 64 位数值槽清零、标签只写字符串池索引;`<`/`>`/`<=`/`>=`
+  (`0x429244`/`0x4291a8`/`0x429374`/`0x4292dc`)只读数值槽 ⇒ 字符串参与
+  排序比较时数值为 **0**。`Value::ordering_number` 落地,`DIV-RT-002` 建档。
+- 诊断带上操作数(类型/长度/前 32 字节 ASCII 预览),取证不再回脚本重跑。
+- `YMVEND`:事件在挂号判断前已发到图形域(`apply_ymvend`,官方 `0x459a64`),
+  但域分支仍按「域命令未接线」挂 `rt.cmd.unimplemented`(`0.554` 样本实测)。
+  图形宿主存在时把 `YMVEND` 计入 handled;`YMV`/`YMVINFO` 原本已接线,同一
+  进程无诊断。
+- 回归:`value::tests::string_ordering_uses_official_numeric_zero`、
+  `fixture::media::ymvend_is_consumed_by_graphics_domain`。
+- `cargo test --locked -p yu-rt`(带语料变量):全部 `test result: ok`,
+  含 `165 passed; 7 ignored`。
+- 实机复核限制:0.481 样本在既有存档/首次启动标志之后,headless 400/2000 帧
+  不再自动走到 `es_charname` 场景;0.554 的 `es_sprite` 需要桌面交互才触发。
+  两条修复由 RE 证据 + 单测/fixture 锁定,实机路径待下一轮桌面测试确认。
+
+## 成果 GFX-GLYPH-CHAIN-RECLAIM (2026-11-27) · 抠格字形链降级后精确回收日志
+
+- 英文位图逐字(`COPY2` 抠格 → `MEIDO` → `MERGE`)每字在 `copy_log` 留一条
+  永久死项:下一次抠格重绑暂存层后旧快照已无人读,但日志只由 `CGEND`/
+  `CG[FILE]` 清理 ⇒ 随字数线性增长,`snapshot_readers`/`prune_copy_log`/
+  `frame()` 的 O(日志) 扫描跟着变贵;到 `MAX_OP_LOG=16384` 时
+  `drain(..half)` 还会连活场景的快照生产者一起丢。这是「英文推进到固定点
+  闪退、中文不闪」的结构性差异(中文走 TEXT/TextRun,不产生这条链)。
+- `yu-gfx`:`GlyphChain` 记录本链 `COPY2`/`MEIDO` 序号与「已降级」标记;
+  下一次抠格命中同一暂存层时,先按与 `prune_copy_log` 同口径的读者判定
+  (其它复制/图像 `source_texture`、除 `dest` 外的活层、屏幕快照纹理依赖)
+  确认无人可观察,再从日志精确删除旧 `COPY2`/`MEIDO` 并回收快照元数据。
+  有读者时保持现状(宁可多留,不能少留);不改日志上限、不改默认关闭的
+  `YU_GFX_COMPACT_IMAGE_LOG`、不消费 `MERGE` 的像素语义。证据锚点:
+  `DIV-GFX-098`(换图回放边界)、`EVID-T-15`(COPY 命令时刻立即执行)。
+- `wgpu`:`asset_identity_base` 从 `frame.layers` 线性查找改走 `layer_index`
+  哈希索引(与既有 `layer_index` 一致),文本合成不再按层数线性比较 `LayerId`。
+- 新增回归 `v555_glyph_chain_reclaims_dead_copies_but_keeps_readers`:
+  200 轮重复抠格后 `copies().len() == 1`(回收前为每条链各一条,共 201);
+  中间有别的层从暂存层 `COPY2` 时必须保留旧链。
+- `cargo test --offline -p yu-gfx --test text_pipeline`:`19 passed; 0 failed`。
+- `cargo test --offline -p yu-gfx --test group --test copy_missing`:
+  `25 passed` / `3 passed`,0 失败。
+- `cargo test --offline -p yu-backend-wgpu --test surfaces --test wgpu --test screen_surface`:
+  `44 passed` / `40 passed` / `3 passed`,0 失败(含
+  `scratch_file_reset_does_not_undo_finished_glyph_merges` 的 Soft/WGPU
+  逐像素对比,该用例本身就覆盖多轮抠格链)。
+- `cargo build --offline --workspace --all-targets`:Finished(仅 `probe_mpg`
+  示例的既有 `unused_mut` 警告)。
+- 未做:真机英文/中文 p50/p95/p99 复测(本轮无设备);`SIZE2` 整图形态链的
+  `MEIDO` 回收未纳入(无 `copy_id`,待按同一读者判定单独补)。
+
+## 成果 GFX-LOG-INDEX (2026-11-27) · 日志读者/规模索引,砍掉每命令的 O(日志) 扫描
+
+- `yu-gfx`:`snapshot_reads`(`CopyId → 有序 seq 多重集`,只计 `Executable`
+  且 `source_texture == Snapshot`)取代 `snapshot_readers()` 的整份日志重扫;
+  活层与当帧屏幕快照仍补 `u64::MAX`。`image_target_counts` /
+  `copy_dest_counts`(目标层 → 项数)给三条热路径做 O(1) 早退:
+  `prune_rebound_image_ops`(每条 `COPY2` 一次,目标层无加工项时不再扫日志)、
+  `drop_ops_for` 的两遍 `prune_copy_log` 与图像 retain(`CGEND` 每帧上千次)、
+  `reclaim_glyph_chain` 的读者判定。
+- 维护点收口:`push_copy_log`/`push_image_log` 登记;单条删除
+  (`supersede_image_op`、`reclaim_glyph_chain`)递减;批量
+  (retain/drain/compact)统一 `rebuild_log_indices()`。命令序与 `CopyId`
+  递增约定不变。
+- 旧全扫描保留为 `debug_assertions` 下的 oracle(`scan_snapshot_readers`),
+  所有 debug 测试自动逐项比对索引,防止漏维护。
+- `cargo test --offline -p yu-gfx`(debug,oracle 生效):各 test binary 全绿
+  (`text_pipeline` 19 / `group` 25 / `copy_missing` 3 / `parity_fixes` 47 …)。
+- `cargo test --offline -p yu-backend-wgpu --test surfaces`:`44 passed`。
+- `cargo build --offline --release -p yu-cli` 通过;新二进制已用于
+  SACRIFICE VILLAINS 真机复跑(带 `--debug-ui --tick-split --spike-log`)。
+- 未做:本轮未取得 Skip 复现数据,`imgacts`/`logs`/`ticksplit` 已就位待下一
+  次复现;`MergePatches` 安全区段与文本合成整层 clone 仍未动。
+
+## 成果 GFX-FNTTMP-CHAIN (2026-11-27) · `_fnttmp` 整图字形链降级,逐字不再走独立纹理 pass
+
+- 真机 spike 取证(SACRIFICE VILLAINS,0.481,`--spike-log --spike-ms 15`):
+  每帧 `imgacts=meido:376,merge:376`,`top=` 前三为
+  `BT.OFF…TIP.MESW.TX`/`_fnttmp1`/`_fnttmp2`,`logs=image:780 copy:387`,
+  `work=50~88ms tick=31~46ms render=16~29ms`。即英文逐字链
+  `COPY/COPY2(整图) → MEIDO → MERGE` **没有降级**,每字三条独立纹理 pass
+  (申请表面 + 建 bind group + blit),与中文的排版字形(一次 paint)相差一个量级。
+- `yu-gfx`:新增 `derive_glyph_chain` —— 在 MERGE 处从日志反推同一条数据流:
+  暂存层当前纹理 = 某条可执行复制的快照,复制来自单资产层、复制后只允许
+  原地 `MEIDO`;单元取复制区域(含端点),整图复制取资产尺寸。不看复制是否
+  带区域、也不要求目标声明过尺寸(`_fnttmp` 形态两条都不满足,抠格候选建不
+  起来)。只接受源/目标 alpha 均为 256 的盖章。降级后 MERGE 变成
+  `TextDraw::image`,由文本合成器一次画完。
+- 回收:重绑暂存层时先 `reclaim_glyph_chain`(现查读者索引),旧
+  `COPY+MEIDO` 无读者即精确删除;日志不再随字数增长。
+- `wgpu`:修复 `set_content` 覆盖层表面时未失效文本合成缓存 —— 图像加工
+  写回原始面后,旧 `text_rev/sig/raw_hash` 仍被当成“已合成文本”,命中路径
+  会把原始面当结果返回,整层文字被抹掉。现清零并丢弃旧 `raw`。
+- 回归:`fnttmp_whole_asset_chain_lowers_and_reclaims`(50 轮:50 条绘制项、
+  `copy_log=1`、`image_log<=2`);`scratch_file_reset_does_not_undo_finished_glyph_merges`
+  补资产尺寸后走降级路径,Soft/WGPU 逐像素仍一致(1×1 墨点 + tint + 缺源空复制)。
+- `cargo test --offline -p yu-gfx`(debug oracle 生效)全绿;
+  `cargo test --offline -p yu-backend-wgpu --test surfaces`:`44 passed`。
+- 已用新 release 重跑真机(带 `--debug-ui --tick-split --spike-log`),待下次
+  spike 复核 `imgacts` 是否从 376 降到个位数;未达到则说明该作只读层不在
+  `_fnttmp` 形态内,按新 spike 的 `top/acts` 继续。
+
+## 成果 GFX-FNTTMP-CHAIN-2 (2026-11-27) · 字形候选改复制时刻建立,MERGE 只查表
+
+- 上一版在 MERGE 处用 `derive_glyph_chain` 倒扫日志,真机 spike 仍见
+  `meido:482 merge:482`(`_fnttmp1/2`):0.481 的暂存层 `CG[FILE=""]`
+  **没有声明 `SX/SY`**,抠格候选的「目标尺寸 ≤4096 或已知」门禁把它拒了。
+- `yu-gfx`:`glyph_cell_candidate` 改在 `COPY/COPY2` 时刻建立候选:
+  - 区域形态:单元 1..=512 自带边界,不再要求目标声明尺寸;
+  - 整图形态(无区域):目标必须不可见、资产 ≤512² 且尺寸已知;
+  - 源必须是单资产层、命令时刻无已画文本;目标存在、非组、空/已知。
+  `MEIDO` 只更新 tint(与 `meido_seq`),`MERGE` 只查表并按 src/dst
+  alpha==256 放行;`derive_glyph_chain` 整体删除,逐字不再扫图像历史。
+- 半透明盖章仍走普通图像加工(文本合成器是 src-over,与 `MERGE` 的
+  混色公式不同,不塞进 `TextImage`)。
+- 测试:`text_pipeline` 20 / `group` 25 / `copy_missing` 3 全绿;
+  `surfaces` 44 全绿;`wgpu` 39 passed +1 复跑通过
+  (`diffusion_permutes...` 首跑受同机游戏进程占用 GPU 影响,单跑通过)。
+- 已重建 release 并重跑真机(`--debug-ui --tick-split --spike-log`);
+  复核指标:`imgacts` 应从每帧 482/376 降到个位数、`logs=image` 同步下降。
+
+## 成果 GFX-CHAIN-DERIVE-3 (2026-11-27) · 字形链在 MERGE 处 O(1) 反推
+
+- 真机复跑仍未降级(`imgacts=meido:482,merge:482`,`_fnttmp1/2`):复制形态
+  不满足候选门禁(暂存层可能先用真实换图创建 ⇒ 非空;或整图形态尺寸/可见性
+  不命中)。不再靠单点门禁猜:在 MERGE 处按数据流反推。
+- `yu-gfx`:新增 `layer_tail`(`每层 last_non_meido_seq` + `last_meido(seq,tint)`),
+  `push_image_log` 维护、单条删除保守清理、批量路径重建。
+  `derive_chain_from_copy(dest)`:
+  - 目标层当前纹理是 `Snapshot(c)`,`c` 在 `copy_log` 里**二分查找**;
+  - 复制可执行、`dest` 一致、`Copy/Copy2`、未冻结文本、源是单资产;
+  - `last_non_meido_seq <= copy.seq`(复制之后没有其它写入);
+  - 单元取复制区域;整图取 `snapshot_sizes`/`asset_sizes`;
+  - tint/`meido_seq` 取 `last_meido`(必须晚于复制)。
+  命中即插入链并走既有降级(alpha==256、MERGE→TextDraw::image)。
+  失败只留一条预算内的 `PERF` 诊断(每会话最多 8 条)打印拒绝原因。
+- 新增回归 `glyph_chain_derives_at_merge_when_copy_candidate_misses`:
+  暂存层先有非空纹理、抠格候选拒绝,MERGE 仍降级(绘制项 asset/x/y 正确)。
+- `cargo test --offline -p yu-gfx`:全绿(`text_pipeline` 21);`surfaces` 44 全绿。
+- 已重建 release 并重跑真机;spike5 若仍见 meido/merge 逐字,`sacrifice-live5.jsonl`
+  会直接给出拒绝原因,按原因收口。
+
+## 成果 GFX-CHAIN-NATURAL-SIZE (2026-11-27) · 整图字形按资产自然尺寸降级
+
+- 真机一次性诊断(`sacrifice-live5.jsonl`)给出拒绝原因:
+  `字形链推导未命中 :/W0/_fnttmp1: size unknown` —— 复制是**整图**,
+  源资产没有在 gfx 侧登记尺寸(`asset_sizes` 缺失),旧实现直接拒。
+- `yu-gfx`:`derive_chain_from_copy` 的整图分支在尺寸未知时改用
+  `width/height = 0`;文本合成器已约定 `0` = 按**资产解码后的自然尺寸**
+  绘制(`paint_draw_refs_assets`:width==0 ⇒ 取 cell 尺寸),不需要 gfx 猜。
+  显式区域仍要求非零。测试改为不注入资产尺寸,断言
+  `image.width/height == 0` 且降级生效。
+- `cargo test --offline -p yu-gfx --test text_pipeline`:`21 passed`(含
+  `glyph_chain_derives_at_merge_when_copy_candidate_misses`)。
+- 已重建 release 并重跑真机;复核指标同上(`imgacts`/`logs=image`)。
+
+## 成果 GFX-CHAIN-SNAPSHOT-SRC (2026-11-27) · 字形链源支持快照(上一跳复制)
+
+- 真机 `sacrifice-live6.jsonl` 剩余拒绝原因:
+  `字形链推导未命中 :/W0/_fnttmp1: source texture not asset`(4 条,预算内)。
+  即 `_fnttmp*` 的复制源本身是**上一跳快照**(字形页先被复制到缓冲)。
+- `yu-gfx`:`derive_chain_from_copy` 的源分四种:
+  资产+整图(尺寸未知用 `0×0` 自然尺寸)、资产+区域(单元)、
+  快照+整图(沿 `snapshot_files` 取回原始资产键,`snapshot_origins` +
+  `snapshot_display_size` 还原采样单元)、快照+区域(暂不支持,交回普通加工)。
+- `cargo test --offline -p yu-gfx --test text_pipeline --test group`:
+  `21 + 25 passed`。
+- 已重建 release 并重跑真机;上一版真机指标已从 `meido:482 merge:482 /
+  logs=image:1471` 降到 `meido:66 merge:64 / logs=image:155`,本轮目标是把
+  剩余 66/64 也降到个位数。
+- 真机同时暴露另一类尖峰:`tick=94.6ms render=2.1ms ops=970996`(脚本一次
+  泵入近百万条命令)—— 属 VM 吞吐/时间片,不是渲染;若后续仍卡,下一刀是
+  skip 时给 VM 设每帧时间片(需先确认官方 skip 的推进节奏)。
+
+## 成果 GFX-CHAIN-ASSET-LAYER (2026-11-27) · 0.555 `FONTCG` 单资产直贴降级
+
+- 黑兽2改(0.555)真机 spike:每帧 `imgacts=merge:149~275`,
+  源层 `:/W0/FONTCG.L2.*` 的拒绝原因 `dest texture not snapshot` ——
+  该作是「每字一个资产纹理层 → 原地 `MEIDO` → 直接 `MERGE` 正文」,
+  没有中间复制;旧识别只覆盖 COPY 形态。
+- `yu-gfx`:新增 `derive_chain_from_layer_asset`(MERGE 处 O(1)):
+  源层纹理是资产、**不可见**、`last_non_meido_seq == 0`、**有原地 MEIDO**
+  → 降级为 `TextImage { asset, cell: None, width/height: 0(自然尺寸), tint }`。
+  不看层名,不扫日志。`CG[FILE]` 换图时清 `layer_tail`,避免上一生命周期
+  的 tint 被当成证据。
+- 门禁收窄的依据:首版只按「资产 + alpha 256」放行,误伤了普通
+  `MERGE/MERGE2` 合成(5 条 surfaces/wgpu 用例失败);普通合成的混色公式是
+  后端各自的实现,不能当字形处理。现在要求「不可见 + 有 MEIDO」,
+  `merge2_matches_soft` / `merge_patches_*` / `acknowledged_prefix_*` /
+  `layer_composite_actions_write_to_id2` 全部恢复。
+- 新增回归 `asset_layer_glyph_chain_lowers_per_char_tint`(资产/tint/落点/
+  自然尺寸);`text_pipeline` 22、`group` 25、`surfaces` 44、`wgpu` 40 全绿。
+- 已重建 release 并重跑黑兽2改;spike2 复核 `merge:` 计数。
