@@ -14,12 +14,16 @@
 //!
 //! 音频设备回调(`render_and_advance`)只做环形缓冲读取、线性插值与加法:
 //! 无堆分配、无解码、无锁外等待。解码在 tick 线程,写入同一把 `SoundState`
-//! 互斥锁内的环形缓冲(整数索引,容量固定 2^18 样本 ≈ 2.7s@48k 立体声)。
+//! 互斥锁内的环形缓冲(整数索引,容量固定 2^20 样本 ≈ 10.9s@48k 立体声)。
 
 use crate::mixer::volume_gain;
 
-/// 环形缓冲样本数(2 的幂;立体声交错 i16)。2^18 = 262144 样本 ≈ 2.73s@48k。
-const RING_SAMPLES: usize = 1 << 18;
+/// 环形缓冲样本数(2 的幂;立体声交错 i16)。2^20 = 1048576 样本 ≈
+/// 10.9s@48k。
+///
+/// 启动瞬间解码器会一次交付数秒音频(读前队列解除视频背压后追赶片头);
+/// 2.7s 的旧容量会把**最旧的样本**丢掉,正好丢片头音乐。10.9s 只占 2MB。
+const RING_SAMPLES: usize = 1 << 20;
 const RING_MASK: usize = RING_SAMPLES - 1;
 
 /// 影片音频统计(诊断/测试)。
@@ -40,6 +44,12 @@ pub struct MovieAudio {
     len: usize,
     /// 源采样率(Hz;0 = 无影片音频)。
     rate: u32,
+    /// 最近一次混音的设备输出采样率(0 = 还没渲染过)。
+    ///
+    /// 与 `rate` 一起构成「有没有在重采样」的唯一判据:`rate != out_rate`
+    /// 时 `render` 走线性插值。issue #5 里出问题的机器正是 48000 源 →
+    /// 44100 设备,而两端采样率此前从不出现在同一行日志里。
+    out_rate: u32,
     /// 源声道数(当前后端恒 2;兼容 1/2)。
     channels: u16,
     /// `MOVIE[VOLUME]` 原值(0..256)。
@@ -48,6 +58,12 @@ pub struct MovieAudio {
     playing: bool,
     /// 重采样相位 ∈ [0,1)。
     phase: f64,
+    /// 已写入环末端的**源 PTS**(秒,影片时间轴)。
+    ///
+    /// 可听位置 = `end_pts − len/rate`;`len` 是尚未消费的源帧数。
+    /// 这是 ffplay `sdl_audio_callback` 的 `audio_clock − 未播完缓冲`
+    /// 同口径;没有它就只能用环水位猜时钟。
+    end_pts: Option<f64>,
     stats: MovieAudioStats,
 }
 
@@ -65,10 +81,12 @@ impl MovieAudio {
             read: 0,
             len: 0,
             rate: 0,
+            out_rate: 0,
             channels: 2,
             volume: 256,
             playing: false,
             phase: 0.0,
+            end_pts: None,
             stats: MovieAudioStats::default(),
         }
     }
@@ -78,8 +96,10 @@ impl MovieAudio {
         self.read = 0;
         self.len = 0;
         self.rate = 0;
+        self.out_rate = 0;
         self.channels = 2;
         self.phase = 0.0;
+        self.end_pts = None;
     }
 
     pub fn set_volume(&mut self, volume: i64) {
@@ -92,6 +112,17 @@ impl MovieAudio {
 
     /// 追加交错 PCM(立体声/单声道)。源采样率变化时清空旧队列。
     pub fn push(&mut self, sample_rate: u32, channels: u16, samples: &[i16]) {
+        self.push_with_pts(sample_rate, channels, samples, None);
+    }
+
+    /// 追加 PCM 并记录该块末端的**源 PTS**(秒)。
+    pub fn push_with_pts(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+        samples: &[i16],
+        end_pts: Option<f64>,
+    ) {
         if sample_rate == 0 || channels == 0 || samples.is_empty() {
             return;
         }
@@ -133,6 +164,7 @@ impl MovieAudio {
             self.ring[at + 1] = r;
             self.len += 1;
         }
+        self.end_pts = end_pts;
         self.stats.pushed_frames += frames as u64;
     }
 
@@ -141,6 +173,15 @@ impl MovieAudio {
     /// `out` 已是其它声音层的混音结果;本函数只做加法。环形缓冲不足时
     /// 剩余输出保持原样(静音)并计入 `underrun_frames`。
     pub fn render(&mut self, out: &mut [f32], out_rate: u32, channels: usize) {
+        // 设备率必须**在提前返回之前**记录。
+        //
+        // 混音线程从启动起就持续回调,但影片音频在第一次 `push` 之前
+        // `self.rate == 0`(下面那条守卫直接 return)。若把赋值放在守卫
+        // 之后,「音频就绪」那一行永远报 `设备 0Hz(设备率未知)`——
+        // 实测 2026-11-29:那句判据形同虚设。设备率与影片无关,先记。
+        if out_rate != 0 {
+            self.out_rate = out_rate;
+        }
         if out_rate == 0 || channels == 0 || self.rate == 0 || !self.playing {
             return;
         }
@@ -220,9 +261,36 @@ impl MovieAudio {
         self.len
     }
 
+    /// 环还能接收多少源帧(供引擎对后端做背压;ffplay 队列满时是阻塞,
+    /// 不是丢最旧样本)。
+    #[must_use]
+    pub fn free_frames(&self) -> usize {
+        (RING_SAMPLES / 2).saturating_sub(self.len)
+    }
+
+    /// 环读头的源 PTS(秒):`end_pts − 未消费源帧/rate`。
+    ///
+    /// 这是 ffplay `sdl_audio_callback` 的 `audio_clock − 未播完缓冲`
+    /// 同口径的可听位置;设备回调消费后 `len` 下降,返回值随之前进。
+    #[must_use]
+    pub fn audible_pts(&self) -> Option<f64> {
+        let end = self.end_pts?;
+        if !end.is_finite() || self.rate == 0 {
+            // 没有可证明的时间轴时 ffplay 的 audclk 是 NAN,不能拿 0 冒充。
+            return None;
+        }
+        Some(end - self.len as f64 / f64::from(self.rate))
+    }
+
     #[must_use]
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// 最近一次混音的设备输出采样率(0 = 还没渲染过)。
+    #[must_use]
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
     }
 }
 
@@ -304,5 +372,44 @@ mod tests {
         m.clear();
         assert_eq!(m.queued_frames(), 0);
         assert_eq!(m.rate(), 0);
+    }
+
+    /// **回归(2026-11-29)**:设备率必须在 `rate == 0` 时也能记录。
+    ///
+    /// 混音线程从启动起就持续回调,而影片音频在第一次 `push` 之前
+    /// `self.rate == 0`。旧实现把 `out_rate` 赋值放在守卫之后,于是
+    /// 「音频就绪」那行永远报 `设备 0Hz(设备率未知)`——真机实测到
+    /// `音频就绪 44100Hz 2ch → 设备 0Hz(设备率未知)`,判据形同虚设。
+    #[test]
+    fn out_rate_recorded_before_any_push() {
+        let mut m = MovieAudio::new();
+        assert_eq!(m.out_rate(), 0, "初始未知");
+        // 还没 push(rate == 0)、也没在播放:仍然要学到设备率。
+        let mut out = [0.0f32; 32];
+        m.render(&mut out, 48_000, 2);
+        assert_eq!(m.out_rate(), 48_000, "设备率与影片无关,必须先记");
+        assert_eq!(m.rate(), 0, "源率仍未知");
+
+        // 设备路由变化(蓝牙/耳机)要跟着更新。
+        m.render(&mut out, 44_100, 2);
+        assert_eq!(m.out_rate(), 44_100, "路由变化后设备率要更新");
+    }
+
+    /// 有源率 + 有设备率之后,`(源, 设备)` 才能判断重采样。
+    #[test]
+    fn out_rate_pairs_with_source_rate() {
+        let mut m = MovieAudio::new();
+        m.set_playing(true);
+        let mut pcm = Vec::new();
+        for _ in 0..480 {
+            pcm.push(1000i16);
+            pcm.push(-1000i16);
+        }
+        m.push(48_000, 2, &pcm);
+        let mut out = vec![0.0f32; 960];
+        m.render(&mut out, 44_100, 2);
+        let (src, device) = (m.rate(), m.out_rate());
+        assert_eq!((src, device), (48_000, 44_100), "两端都要可读");
+        assert_ne!(src, device, "不等即在重采样(issue #5 头号嫌疑)");
     }
 }

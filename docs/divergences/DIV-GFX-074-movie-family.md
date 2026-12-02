@@ -134,15 +134,71 @@ SMPEG/libmpeg2、pl_mpeg),而不是 10–80MB 的 FFmpeg;官方 `CODEC` 探测�
 外置工厂,显式 `external` 会得到可恢复诊断。`MOVIEINFO[CODEC]` 的官方
 0/1/2/255 语义不变(MP4/AVI 仍报 0xFF,与官方一致)。
 
+**2026-11-28 扩展(Android 全格式兜底)**:Android 壳新增**静态链入的
+FFmpeg 软解后端** `crates/yu-platform/movie-libav`(libavformat/libavcodec/
+swscale/swresample;C 封装 `shim.c` 隔离 FFmpeg 结构体布局)。宿主用组合
+后端 `host-android/src/movie.rs` 的 `AndroidMovieHosts`:MP4/MKV/WebM/TS
+先试设备 MediaCodec,ASF/AVI/MPEG-PS 等系统栈不认的容器先走 FFmpeg;
+一条失败自动换另一条。触发背景:YU-RIS 5xx(SV、黑兽2改、はじめるセカイ
+等)的 OP/ED 是 **ASF + VC-1 Advanced + WMA**,Android 官方支持格式表
+不含 WMV/VC-1,系统栈必然打不开(桌面能播是因为调系统 ffmpeg)。库由
+`tools/android/build-ffmpeg.sh` 在 Linux/WSL 交叉编译(仅 LGPL 组件,
+组件表见脚本),每个 ABI 增加约 7~8 MiB,不入库。
+
+**2026-11-29 扩展(全量组件 + 解码路由拆分)**:修复「视频能播、声音没有」
+的两条真实路径:
+
+1. **GIRLDORM(`pac/Movie01.mpg`)** 是 **MPEG-PS + MPEG-1 video + MP2
+   audio**。旧组件表只开了 `mpegps`;FFmpeg 7.1 的 mpegps 解复用时不给出
+   视频 `codec_id`,要靠 `avformat_find_stream_info` 用**裸流 demuxer**
+   (`mpegvideo`)探测 PES 里的 MPEG-1/2 视频。缺 `mpegvideo` 时探测失败
+   → 视频 `codec_id=NONE` → shim 报「影片没有视频轨」→ 外置 libav 打开
+   失败,回退系统 MediaCodec/内置 pl_mpeg,二者都没有 MP2 → 静音。
+   实测:只开 `mpegps` 必失败;补 `mpegvideo` 后同一份 shim 解出 96.05s
+   音频。
+2. **hajiron(`pac/op.ypf`/`op_c.ypf`)** 是 **MP4 + H.264 High 1080p60 +
+   MP3(mp4a/esds 0x6B)**。文件本身在标准 Android 10 的 MediaExtractor/
+   MediaCodec 上可完整解出 99.4s 音频,libav 也可;但部分机型/厂商栈会
+   在系统栈成功出画面后卡住音轨。旧 `AndroidMovieHosts` 只在系统 `open`
+   失败时才回退 FFmpeg,这种「视频-only 会话」会永久静音。
+
+为此:
+- `tools/android/build-ffmpeg.sh` 改为**全量启用** demuxer / decoder /
+  parser / bsf(每 ABI 约 474 个解码器、353 个解复用器),不再维护手写
+  清单;编码器、复用器、滤镜、网络、硬件加速仍关闭。
+- 壳的「视频解码」拆为四个独立选项:`auto`(默认)/`media`(仅系统媒体栈)
+  /`ffmpeg`(仅外置全量 FFmpeg)/`builtin`(内置 MPEG-1 + MP2)。`media`、
+  `ffmpeg` 在宿主 JSON 层折成引擎 `external` + 路由,用户可强制所有影片
+  走软解。
+- `auto` 优先级(2026-11-29 调整):**内置全量 FFmpeg 软解 → 设备
+  MediaCodec → 内置 pl_mpeg**。软解与桌面同一套解码器,行为可预期;
+  只有 `auto` 有兜底,`media` / `ffmpeg` / `builtin` 强制选项失败即报错,
+  不静默换后端。
+- 音频选轨(2026-11-29):libav 不再只挑一条“最佳轨”。遍历全部音频轨,
+  逐条用独立解复用器预解码验证(600 个包内必须产出 `nb_samples > 0` 的帧),
+  第一条真正可用的轨才接入;首选轨缺解码器/无输出时自动换下一条。shim
+  暴露 `audio_present` / `audio_ready` / `audio_desc`,auto 在“软解有画面
+  但无可用音轨”时再试 MediaCodec;系统栈同样逐条音频轨试解码器。
+
 ## 5. 限制(显式)
 
 - **内置**后端只解 **MPEG-1 program stream**;`MOVIEINFO[CODEC]` 为
-  `2`/`0xFF` 的影片(MPEG-2、AVI、MP4…)需要外置后端。Android 外置的
-  容器/编码支持取决于设备的 MediaExtractor/MediaCodec(官方保证格式表
-  不含 MPEG-PS;AVI 不保证);不支持时 `auto` 回退内置,`external` 报
-  `movie.decode` 诊断。
-- 音频已接(B16):内置后端解 MP2;外置后端解设备支持的音轨并降混为
-  立体声 i16。音频解码失败只降级为无音频,不阻断视频。
+  `2`/`0xFF` 的影片(MPEG-2、AVI、MP4…)需要外置后端。Android 外置
+  `auto` 先走内置全量 FFmpeg,打不开再试设备 MediaCodec,两者都不支持时
+  由引擎回退内置;`media` / `ffmpeg` 强制选项不兜底,失败报 `movie.decode`。
+- **Android FFmpeg 后端**(2026-11-28 起;**2026-11-29 改为全量组件**)
+  兜住系统栈不认的格式:libavformat 的全部 demuxer + libavcodec 的全部
+  原生 decoder/parser/bsf(每 ABI 约 474 decoder / 353 demuxer),覆盖
+  ASF/WMV(VC-1、WMV1-3)、AVI、FLV、RM/RMVB、MPEG-PS/TS、MP4/MKV/WebM
+  等容器,以及 WMA(含 Pro/Lossless/Voice)、MP2/3、AAC、AC-3/E-AC-3、
+  DTS、FLAC、Vorbis、Opus、RealAudio、ADPCM、PCM 等音频与 MPEG-1/2/4、
+  H.263/H.264/HEVC、VVC、VP6/8/9、AV1(软解)、RealVideo、MJPEG、Theora
+  等视频。仍不支持 AVS2/3 与 DRM/私有封装;AV1/VVC 软解较慢。`auto` 下
+  **先走内置 FFmpeg 软解**,打不开再试 MediaCodec 硬解;`ffmpeg` 选项则
+  强制只走软解。
+- 音频已接(B16):内置后端解 MP2;外置后端解音轨并降混为立体声 i16。
+  `auto` 优先 libav;libav 打不开才用 MediaCodec,后者声明了音轨却没有
+  解码器时记 warn 并保持无声(不阻断画面)。
 - 影片模式下「遮住所有图层」由 `GfxState::set_movie_overlay` 实现(整帧只
   投影影片层),宿主负责每 tick 注入当前帧。
 - 影片模式下"遮住所有图层"是**宿主呈现责任**:宿主读 `Vm::movie_mode()`,

@@ -11068,7 +11068,7 @@ UNIMP [gfx] gfx.window.unsupported @ s9 pc99: WINDOW: 窗口参数未分类: MIN
 ### 取证
 
 1. **参数表(工程自证,真值层级 3)**:用新增探针
-   `cargo run -p yu-engine --example probe_cmd_params -- <root> WINDOW WINDOWINFO`
+   `cargo run -p yu-engine --example probe_libav_cmd_params -- <root> WINDOW WINDOWINFO`
    从两个样本工程的 `ysc.ybn` 直接读出声明序 —— 两者一致:
    - `WINDOW`:… 14 `MINIMIZE` / 15 `MAXIMIZE` / **16 `MAXMODE` / 17 `MINMODE`**
      / 18 `CLOSEMODE` / 19 `FLASH` / 20 `FLASHTIME` / 25 `RESIZE`;
@@ -16673,11 +16673,11 @@ YURIS_SAMPLE_SDK0495=<sdk-0.495>/システム \
 cargo test -p yu-save --lib
 # → 31 passed; 0 failed
 PROBE_VM_DIAG= \
-cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal;无 rt.cmd.unimplemented;layers=119/vis=26,
 #   停在 es_select2.yst pc130(语言选择输入循环)
 TRACE_ALL=1 \
-cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → f3 s57 pc13 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt
 ```
@@ -16710,11 +16710,11 @@ cargo test -p yu-rt --lib scenario
 cargo test -p yu-rt --lib
 # → 131 passed
 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → f3 s57 pc15 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt;ERR=0
 PROBE_VM_DIAG= \
-  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+  cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal / 无 rt.cmd.unimplemented;aligned_stub 2→1;
 #   layers=119 vis=26,停在 es_select2 pc130(输入循环)
 ```
@@ -16766,11 +16766,11 @@ cargo test -p yu-rt --lib
 # → 131 passed(含 Big5 字面量/词法器用例)
 # 本样本显式 Big5(语言由游戏选择;此处只给执行 codec)
 PROBE_VM_PATCH=big5 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → ERR=0;f3 s57 pc15 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt
 PROBE_VM_PATCH=big5 PROBE_VM_DIAG= \
-  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+  cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal / 无 rt.cmd.unimplemented;layers=119 vis=26
 ```
 未执行 git 写操作。未闭合:三语言数组(`$2868/2869/2870`)与
@@ -16820,7 +16820,7 @@ cargo test -p yu-gfx --test info_query
 YURIS_SAMPLE_ERIS_ROOT=... YURIS_SAMPLE_SDK0495=... cargo test -p yu-save
 # → 31 passed
 PROBE_VM_PATCH=big5 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 60
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 60
 # → 无 Fatal / 无 unimplemented;f3 s60 pc1/2/3 TEXT scenario/scenario_start.txt,
 #   三数组 $2868/$2869/$2870 各 122 行
 ```
@@ -18939,3 +18939,697 @@ python .agents/skills/yuris-translation/scripts/validate_translate.py   target/t
 - 新增回归 `asset_layer_glyph_chain_lowers_per_char_tint`(资产/tint/落点/
   自然尺寸);`text_pipeline` 22、`group` 25、`surfaces` 44、`wgpu` 40 全绿。
 - 已重建 release 并重跑黑兽2改;spike2 复核 `merge:` 计数。
+
+## 成果 MOVIE-LIBAV-ANDROID (2026-11-28) · Android 影片接入 FFmpeg 软解
+
+- 根因:YU-RIS 5xx(SV、黑兽2改、はじめるセカイ等)的 OP/ED 是
+  **ASF(WMV)容器 + VC-1 Advanced + WMA**,扩展名却是 `.ypf`
+  (`pac/op.ypf`、`SV_*_ED_*.ypf`)。Android 官方支持格式表不含 WMV/VC-1,
+  MediaExtractor/MediaCodec 打不开;`auto` 回退内置 pl_mpeg(只解
+  MPEG-1)也失败,脚本 `MOVIEINFO[PLAY]` 读 0 直接跳过影片。桌面能播是
+  因为桌面注入的是 `yu-movie-ffmpeg`(系统 ffmpeg 子进程)。
+- 新增 `crates/yu-platform/movie-libav`:静态链入 FFmpeg
+  (libavformat/libavcodec/swscale/swresample),`src/shim.c` 用 C ABI
+  隔离 `AVFrame/AVPacket` 布局;Rust 侧实现 `MovieHost`(open/frame/
+  take_audio/暂停与结束语义与 Android 后端一致)。
+  FFmpeg 配置见 `tools/android/build-ffmpeg.sh`:ASF/AVI/MPEG-PS/TS/
+  MP4/MOV/MKV/WebM/FLV/OGG/RM 容器;VC-1、WMV1-3、MPEG-1/2/4、
+  H.263/H.264/HEVC、AV1、VP6/8/9、RealVideo、MJPEG、Theora、Cinepak、
+  Indeo、SVQ、HuffYUV 等视频;WMA/MP2/3、AAC、AC-3/E-AC-3、DTS、
+  FLAC、Vorbis、Opus、RealAudio、ADPCM、PCM 等音频。仅 LGPL 组件。
+- 宿主组合后端 `host-android/src/movie.rs`(`AndroidMovieHosts`):
+  MP4/MKV/WebM/TS 先试设备 MediaCodec;ASF/AVI/MPEG-PS 等先走 FFmpeg;
+  一条失败自动换另一条。设置页文案/帮助/能力探测补 FFmpeg 说明。
+- 构建:`tools/android/build.sh` 增加 FFmpeg 静态库预检;
+  `third_party/ffmpeg/{src,android}` 不入库;`movie-libav/build.rs`
+  盯住 `.a` 变化,组件表变更会触发重链。
+- 验证:`cargo build -p yu-host-android --release --target
+  x86_64-linux-android` 通过;`tools/android/build.sh arm64-v8a x86_64`
+  产出 release APK:arm64-v8a 30,188,801 字节(≈28.8 MiB)、
+  x86_64 33,231,736 字节(≈31.7 MiB);so 由 12.0/14.2 MiB 增至
+  19.8/22.9 MiB(每 ABI +7~8 MiB)。`cargo build --workspace
+  --all-targets` 与 `yu-host-android` 27 项测试通过。未做真机解码验证
+  (主人要求),真机首测建议用 SV 的 `pac/op.ypf` 看
+  `[movie] libav … 解码` 日志。
+
+## 成果 DOC-DEMO-0454 (2026-11-28) · README 补 0.454 桌面演示图
+
+- 样本:RWA 目录(`saikyo.exe`),自识别 `yuris=0.454`,包头 `0x1C6`、
+  exe 产品版本 `0,454` 三方一致。
+- 新增 `docs/assets/case/9_d.png`:桌面窗口模式(`--mode desktop`,
+  backend=wgpu)跑进正文对话的画面,标题栏自带
+  `YU-RIS 0.454 · yuris-kernel 0.5.4`,可当版本证据用。
+- `README.md` / `README.en.md` 演示段在九宫格后加该图;BETA 4 行
+  「抽样实机通过」列表补 0.454。
+- 启动需 `--save-root`:工程根建 `save/` 报 `os error 5`(Low 完整性标签,
+  非内核问题)。
+- 验证:`./target/release/yu-cli.exe run <games>/Test/<RWA 样本>
+  --until-frame 240 --save-root target/rwa-save --shot target/rwa-shot240.png`
+  → `identity: ... yuris=0.454`、frame 240 标题画面无缺资源;
+  桌面模式窗口标题实测同上。
+
+## 成果 GFX-ACTIVE-LAYERS (2026-11-28) · 按读者闭包裁剪逐层规划,修复读档后 4ms 不回落
+
+- 根因(0.555 存档/读档界面):
+  - 读档会实例化存档 UI 的上千个控件层;关闭界面后游戏不 `CGEND` 它们
+    (重开回到同一高水位 2170/2178,不是每次存档新增),但 `frame()` 把
+    `nodes` 全量投影、后端对每层跑 `base_token/sync_base`,常驻不可见层
+    每帧付 O(层数):1435 层时 frame_build 1.1ms、plan 2.4–2.6ms。
+  - 其中被 CGS 屏幕快照捕获的层被 `snapshot_layers` **永久**当成读者:
+    快照冻结后仍逐帧重放捕获层的加工链(实测 `imgacts=merge:92`),
+    `active` 也被拉回全量。
+- 修复:
+  - `CompositorFrame.active_layers`:本帧绘制树 + 实际发射复制的源 +
+    被读组的可见内容 + 过渡配对/遮罩 + 文本目标 + 祖先。`layers` 仍是
+    完整状态表(存活剪枝、快照保活、组尺寸、诊断口径不变),wgpu 只为
+    active 建索引并跑逐层同步。
+  - 图像惰性门禁改用**有效可见性**(父组 `E=0` 时子层不再物化);读者只
+    从**实际发射的复制**出发,已烘焙复制不再永久钉住源层加工链。
+  - 已烘焙的屏幕快照不再展开内部图层;快照 `layer_ids` 只记实际参与该次
+    屏幕合成的层(pass op 引用 + 文本目标),不再记整张节点表。
+  - 组离屏 pass 契约保持不变(隐藏组仍生成,COPY/过渡可读它的表面)。
+- 观测(0.555 西班牙语样本,desktop/wgpu,`--spike-ms 10`,读档后稳定态):
+  - 0.5.4+lazy 基线:layers=1435–1438 active=全量 render=3.7–4.2ms
+    (frame_build 1.1、plan 2.4–2.6、passes=13–276、`imgacts=merge:92`);
+  - 本次:layers=1435 **active=53** passes=13 frame_build=0.8
+    plan≈1.5–1.8 render≈2.0–2.2ms `imgacts=merge:0` copies=0;
+    与 402 层基线(render 1.4–1.9ms)基本持平,余下主要是文本合成
+    `text≈1.0–1.3ms`。
+- 回归:`cargo test -p yu-gfx`(含 text_pipeline 22、group 25)、
+  `-p yu-backend-wgpu --test surfaces`(44)/`--test wgpu`(40)/
+  `--test screen_surface`(3)、`-p yu-backend-soft`、`-p yu-engine` 全绿;
+  新增 3 条用例(隐藏组子层惰性、复制读取隐藏源、组变可见补放)。
+  `reused_copy_surface_preserves_each_merge_sources_color` 的纹理 pass
+  计数 2→1(`MEIDO` tint 已折进 `TextDraw::image`,逐点像素断言不变)。
+- 备注:`yu-cli` `logging_guards` 的 `silent_fallback_audit` /
+  `src_has_no_direct_terminal_macros` 在 HEAD 已红(未标注 `unwrap_or`
+  47>32、`yu-rt` 两文件超白名单、`state.rs` 的 `eprintln` 是 pass_trace
+  既有代码),与本次改动无关。
+
+## 成果 2XX-SUPPORT (2026-11-28) · 2xx 商业语料(0.263/0.289/0.290)启动与通用 ABI 派生
+
+- 目标:真实 2xx 商业语料(非 SDK 示例)按官方引擎行为启动;差异走结构门控,
+  不为单个 build 加特化表/分支。
+- 样本:
+  - `<0.263 商业>` = `<games>/<0.263 商业>`(`pac/bn.ypf`,12 包);
+  - `<0.289 商业>` = `<games>/<0.289 商业>`(`pac/ysbin.ypf`,5 包);
+  - `<0.290 商业>` = `<games>/<0.290 商业>`(`pac/bn.ypf`,7 包);
+  - `<0.290 重打包>` = `<games>/<0.290 重打包>`(`pac/cgsys.ypf` 可读;
+    `pac/bn.ypf` 为汉化重打包自定义加密,本轮未破解)。
+- SDK 现状:`YU-RIS_Guide` 2xx 只有 Beta 2 0.255 与 Beta 3 0.292 的
+  `YSCom.ycd`;0.276 只有源码 sample,没有 0.263/0.290 的编译器定义。
+
+### 1. 取证
+
+- 0.263 `ysbin/yscfg.ybn` 98 字节:宽/高 `+0x14/+0x18`、标题长 `+0x3C`、
+  标题 `+0x3E`,文件恰好闭合 → 新增 `YscfLayout::V263`(结构裁决,无
+  `version == 263` 分支)。
+- 0.290 `ysbin/yscfg.ybn` 110 字节:宽/高 `+0x10/+0x14`、标题 `+0x42`
+  → 既有 `YscfLayout::Old`。
+- 0.289 `ysbin/yscfg.ybn` 80 字节:V292,1024×768。
+- 系统变量 ABI:
+  - 0.289 的 `ysv` 与 0.292 表 **482/482 全等**;
+  - 0.263 的 `ysv` 前缀 475 项:对 0.255 删 32 个 `_PAD_BUTTON1..32`、
+    32 个 `_PADNUM_BUTTON1..32`,`_DROPFILE` dims `[]→[1024]`;
+  - 0.290 的 `ysv` 前缀 477 项:对 0.292 在 id 52 前插入 1 个字符串槽、
+    尾部少 6 个键名;REA 官方 0.290 `merichri.exe`(sha256 `27559ae4…`)
+    的 `FUN_00410eec` 用 **477 项**跳转表(VA `0x4a3700`),`id 53` 返回
+    `0x122`(=290),`id 52` 走 default,逐项吻合。
+- 0.290 `CGACT` 参数表新增 `LEFT/RIGHT/TOP/BOTTOM`;真实脚本
+  `CGACT[RESIZE=1 BOTTOM=n LEFT=n]`(s93 pc1619..)。
+- 0.263/0.290 标题 LOGO 用 `CGACT[ROTATION=1 ID=源 ID2=目标 SET=度]`。
+- 0.290 重打包 `cgsys.ypf` 索引块末尾有 2 字节 0 对齐填充(1940 条走完后
+  `0x1aeec`,头部声明 `0x1aeee`);名字 key 0xC0、CRC32,1940/1940 命中。
+
+### 2. 改动
+
+- `yu-format/src/yscf.rs`:新增 `V263`;候选仍按宽高/标题长/文件尾精确
+  闭合唯一裁决;单测 `v263_layout_uses_0x3c_caption`。
+- `yu-rt/src/sysvar_abi.rs`:**删除 per-build TSV**,`select_for` 第 2 级
+  改为通用结构派生:
+  - 工程前缀 = kind=1、id 从 0 连续、`ty != 0`;
+  - Needleman-Wunsch 对齐 `(type,dims)`,精确 0 / 同 type 改 dims 1 /
+    跨 type 5 / 插删 2,同代价最小位移;锚定 id 0;基线只取 `len+64`;
+  - 选族按 `(版本距离, 主代价, 位移代价)`,同分失败;派生表自校验;
+  - 新增 `source_ysv_sha256` / `derivation` 进日志。
+- `yu-gfx/src/state.rs`:
+  - 原地滤镜族统一允许显式 `ID2` 目标(读源→写目标),不再只对 ROTATION;
+  - `LEFT/RIGHT/TOP/BOTTOM` 作为 `X/X2/Y/Y2` 的通用边距别名。
+- `yu-vfs/src/ypf.rs`:索引块走满 entryCount 后允许 ≤7 字节全零对齐填充;
+  仍拒绝其它 delta。
+- 测试:`parity_fixes.rs::in_place_filter_with_id2_writes_target`;
+  `sysvar_abi` 新增 0.290 插入/0.263 块删除/单槽改型/负例;
+  `yu-vfs/tests/real_sample.rs` 新增 0.263/0.289/0.290 YSCF 与重打包零填充
+  env 门控用例(缺样本显式 skip)。
+
+### 3. 原始结果
+
+```text
+<0.263 商业> --until-frame 120(当前代码):
+  identity: game="<0.263 商业>" yuris=0.263
+  frame: 120 viewport: 800x600
+  ops: 111 total, 111 drawn, 0 skipped
+  missing assets: 0; UNIMP=0 Fatal=0
+  table.fallback: sysvar-abi-0255 (derived, matches=474 subs=1 inserts=0 deletes=64)
+  (240 帧旧基线同为 111 ops / 0 skipped)
+```
+
+```text
+<0.289 商业> --until-frame 5:
+  identity: game="<0.289 商业>" yuris=0.289
+  frame: 5 viewport: 1024x768
+  layers: 45 (visible 22), passes: 6
+  ops: 25 total, 25 drawn, 0 skipped
+  UNIMP=0 Fatal=0
+  table.fallback: sysvar-abi-0292 (exact, 482/482)
+```
+
+```text
+<0.290 商业> --until-frame 240(当前代码):
+  identity: game="<0.290 商业>" yuris=0.290
+  frame: 240 viewport: 800x600
+  ops: 130 total, 130 drawn, 0 skipped
+  UNIMP=0 Fatal=0
+  table.fallback: sysvar-abi-0292 (derived, matches=476 subs=0 inserts=1 deletes=6)
+  (60 帧带事件版 83 ops / 0 skipped,986,663 事件全部 drain)
+```
+
+```text
+YURIS_SAMPLE_V2_* 真实包门控:
+  v263_pack_yscfg_layout ok (V263/800x600)
+  v289_pack_yscfg_layout ok (V292/1024x768)
+  v290_pack_yscfg_layout ok (Old/800x600)
+  v290_repack_index_zero_padding_is_accepted ok (1940 条, 1940/1940 名字哈希)
+```
+
+```text
+cargo test -p yu-format -p yu-rt -p yu-engine -p yu-vfs -p yu-gfx:
+  yu-format 87 单测 + 各集成全绿
+  yu-rt 185 单测 + consistency 4(带 ERIS env)全绿
+  yu-gfx 48 parity + 30 info + 25 group + 22 text + 13 transition + …
+  yu-vfs 全绿(新增 4 条 env 门控真实包用例)
+  0 failed
+```
+
+### 4. 结论与未完成
+
+- 0.263/0.289/0.290 三份真实商业语料均启动到可绘制帧,启动链
+  `UNIMP=0`;0.263 的 LOGO 旋转、0.290 的 `RESIZE` 边距已按通用规则放行。
+- 过渡 `CG[T/TID/TA]`、`MOVIE` 既有实现继续生效;`FLASH`(SWF)仍无播放器,
+  只在脚本条件分支出现,记录为后续独立项。
+- `<0.290 重打包>` 的 `pac/bn.ypf` 是汉化组自定义加密容器(无 `YPF`/`YSTB`
+  明文、无直接指针),本轮未破解;`cgsys.ypf` 零填充已支持。其余 0.290
+  样本不受影响。
+- 观察:同一 0.290 样本 `--until-frame 600` 在 >240 帧后长时间无推进
+  (进程低 CPU,疑长电影/吸引模式的同步等待);240 帧验收通过,600 帧长跑
+  留作后续单独排查,不影响首帧/标题路径。
+- 未为 0.263/0.290 落盘任何 per-build ABI 表;其他小版本若结构与官方族
+  唯一对齐则同样可用,不唯一/改型过多则按 `table.version` 拒绝(A5)。
+
+### 5. 截图对齐补记(2026-11-28)
+
+- **名字窗白底**:`<0.263 商业>` 的 `cg/main/name_window.bmp` 是 174×43
+  **32bpp BI_RGB**,第 4 字节 alpha 实测 5,348 个 0 / 1,962 个 255;
+  `image` crate 对 BI_RGB 32bpp 走 `RGB32`(alpha 全 255),白底实心。
+  新增通用 BGRA 路径(`DIV-GFX-101`):BI_RGB 32bpp 按真实 alpha 解码,
+  全 0 alpha 的旧资产回退不透明;单测 + 真样本
+  `real_bmp32_sample_preserves_alpha` 通过。
+- **转场缓冲缺层**:s226 pc121/122 `CG[ID=SRCCG A=0]`/`DESTCG A=0`
+  无 FILE,旧实现按纯探测不建层 ⇒ pc299 `CGACT[SWAP]` 报两层不存在。
+  改为“无 FILE/RID 但带状态参数 ⇒ 建空白层;只给 ID 的纯探测仍不建层”
+  (`DIV-GFX-102`),新增
+  `cg_missing_layer_with_state_param_creates_blank` 并保留原探测用例。
+- 仍观察到的差异:
+  - `LOAD` 全局存档 `@1227` 目标 `INT[256,160]` vs 盘上块 `INT[255,160]`
+    (`rt.var.shape`,手册明确“尺寸不同 = 错误”,官方也会报;未改)。
+  - s225 `TX.NAMECG` 缺层:该层由名字 CG 的创建路径提供,当前样本未建;
+    与名字窗 BMP alpha 修复分开,留作后续。
+  - `FLASH`(SWF)无播放器;`<0.290 重打包>` `bn.ypf` 自定义加密未破解。
+
+### 6. 演示与手动验证(2026-11-28)
+
+- README 演示表新增 `0.263 · 对话（桌面窗口）`:
+  `docs/assets/case/0_d.png`(名字窗白底修复后的实机画面)。
+- 当前 release `yu-cli.exe`(sha256
+  `61370711c95b3e48e1ecf87f1979b17b821bd1873200eadb96896825062b9949`)
+  已复制到 `<games>/his/yu-cli.exe`,供主人手动试存档。
+- 典型帧新截图(README 演示表):`0.263 标题` `0_t.png`、`0.289 对话`
+  `10_d.png`、`0.290 对话` `11_d.png`;`0.263` 的 LOGO 旋转动画在
+  `ID2` 原地滤镜改为读**源层**像素后,中间漩涡完整(soft/wgpu 同语义)。
+
+| 样本 | 版本 | 验证路径(桌面 / wgpu) | 截图 |
+|---|---|---|---|
+| <0.263 商业> | 0.263 | 启动 → 标题画面 | `docs/assets/case/0_t.png` |
+| <0.289 商业> | 0.289 | 启动 → 标题 → 游戏内对话 | `docs/assets/case/10_d.png` |
+| <0.290 商业> | 0.290 | 启动 → 标题 → 游戏内对话 | `docs/assets/case/11_d.png` |
+
+### 7. 存档交换:`SCRIPTPOS.pc` = code 段字节偏移(2026-11-28)
+
+- 症状:0.289 官方 exe 读内核档 → 立绘恢复、无对话框、随即崩溃
+  (`0xc0000005`,`EIP=0`,faulting module `unknown` offset 0)。
+- 取证:`save00001.sd` DNO10 的 `pc=1698` 恰等于
+  `s110.code_offset_at(61)`;第 61 组正是 DNO4 末行台词的 `WORD`
+  (`line=138`),相邻 `WAIT` 在 `line=135`(=`text_line`)。内核旧档同字段
+  存的是组下标(`211`,其 code 偏移 `5210`);官方按字节偏移从指令中段
+  起跳 → 非法 opcode/函数指针 → `call [0]`。
+- 修复(结构语义,无版本号分支):
+  - `TASKINFO[SCRIPTPOS]` 编码:组下标 → `code_offset_at`;
+  - `TASK[SCRIPTPOS]` 解码:code 偏移 → `pc_covering_code_offset`
+    (非指令起点取覆盖组);
+  - IF/GOSUB/LOOP 帧位同换算,GOSUB 按帧自己的 `return_script`;
+  - 旧内核 8 字节 blob 保持组下标;非 V2(无 `code_offsets`)不变。
+- 台账:`docs/divergences/DIV-RT-084-scriptpos-pc-code-offset.md`。
+- 复测注意:存档里的 SCRIPTPOS 是变量快照(`SAVE DNO=10 SET=$050C`;
+  读档 `LOAD DNO=10 LET=$0B15` → `TASK SCRIPTPOS=$0B15` → `LET $050C=$0B15`)。
+  载入旧内核档后**立即**存档会把旧 blob(组下标)原样带走;须在场景里推进
+  一行触发 s31 `TASKINFO ... LET=$050C` 后保存,写出的才是 code 偏移。
+  运行期探针(240/1200 tick)已见 `$050C` = s68 `pc=102`
+  (`code_offset_at(5)`) / s109 `pc=108`(`code_offset_at(2)`)。
+
+```text
+cargo test -p yu-rt --test fixture task_scrip_pos   → 2 passed
+cargo test -p yu-rt --test fixture                  → 166 passed / 7 ignored
+cargo test -p yu-rt --test corpus_v2                → 3 passed
+cargo test -p yu-rt --test consistency (ERIS env)   → 4 passed
+cargo build --workspace --all-targets               → 通过
+```
+
+## 成果 REVIEW-FIX (2026-11-28) · 提交审查快修:路径越界、边距门控与文档收口
+
+- 路径 confinement:`confined_path` / `save_root_path` 拒绝绝对/盘符/UNC
+  形式(`Path::join` 遇到绝对路径会替换 save 根;目标不存在时
+  canonicalize 兜底不执行,SAVE 会在根外建文件)。补了“根外真实文件
+  必须判不存在”的回归用例。
+- `CGACT` 的 `LEFT/RIGHT/TOP/BOTTOM` 别名只在 `RESIZE` 生效(证据仅来自
+  RESIZE);`cgact_margin_aliases_are_resize_only` 覆盖。
+- 图像描述符优先级收口到 `effective_image_layout` 一处
+  (`build_container` 不再内联第二份)。
+- 文档:`DIV-RT-083-packed-0263-exe.md` 建档(0.263 加壳残余);
+  DIV-GFX-099 更正“后端读源层”事实;DIV-GFX-100 补 RESIZE-only 门控;
+  DIV-RT-017 删占位空行;V263 注释改为“四个 dword + +0x3C 标题长”。
+- 测试环境脆弱:`confined_path_accepts_cp932_projected_root` 原来用纯
+  ASCII 目录名,前提(中文不可表示)不成立;改用含汉字的目录名。
+- 挂账:A2/A3/B1/B3/B4/B5/C3/C4/D3(像素级)/D6/E2/E3,见
+  `docs/tasks/open-findings-2026-11-28.md`。
+
+```text
+cargo test -p yu-save --lib(带 ERIS/SDK0495 env) → 50 passed / 3 ignored
+cargo test -p yu-rt --test fixture                  → 166 passed / 7 ignored
+cargo test -p yu-gfx                                → 51 parity + 文档测试全绿
+cargo build --workspace --all-targets               → 通过
+```
+
+## 成果 README-DOCS (2026-11-28) · 版本状态、补丁形式与支持表收口
+
+- 版本:BETA 3 / 5xx 标为可用,BETA 2 保持适配中;对应徽章改绿。
+  发布描述生成器 `tools/release/release_notes.py` 的 `SUPPORTED_VERSIONS`
+  同步(5xx / BETA 3 可用、`2ea44f`)。
+- 首屏一句「支持的补丁形式」:散盘 `ysbin/`、`translate.json`、
+  `hook.ini`+ttf、v555 原生多语言;明确不支持 exe/DLL 注入与自动打包
+  (回写 YPF),`.ypf` 状态标为「读(不回写)」。
+- 「支持范围」改为「支持的平台」/「支持的版本」两表同行;版本表只留
+  「版本范围 / 是否支持」;删除 `5xx（0.500–0.555）现状` 节。
+- 演示段与 `docs/assets/case` 保持 HEAD 原样(`9_d`;`9_t` 不入库)。
+- 验证:演示段 `diff` 无差异;`git status docs/assets/case` 为空;
+  两份 README 表格结构与版本行一致。
+
+## 成果 RELEASE-FFMPEG (2026-11-28) · 发布 Android job 补 FFmpeg 静态库构建
+
+- `.github/workflows/release.yml` 的 `android` job 在打包前新增
+  `Cache FFmpeg`(`third_party/ffmpeg/{src,android}` + `~/.cache/yuris-ffmpeg`,
+  key 取 `tools/android/build-ffmpeg.sh` 哈希)与 `Build FFmpeg static libs`
+  (取 `$ANDROID_HOME/ndk` 最高版本,导出 `ANDROID_NDK_HOME`;两个 ABI 的库
+  都在时跳过,否则跑 `tools/android/build-ffmpeg.sh arm64-v8a x86_64`)。
+  修复此前 `build.sh` 因缺少 `libavcodec.a` 预检而必然失败的问题。
+- 验证:`python yaml.safe_load(release.yml)` → YAML OK;android job 13 步,
+  顺序为 … → Cache FFmpeg → Build FFmpeg static libs → Check signing secrets。
+
+## 成果 MOVIE-ALLFORMAT (2026-11-29) · 影片音频三条链路补齐 + FFmpeg 全量组件
+
+- 根因 1(GIRLDORM `Movie01.mpg` = MPEG-PS + MPEG-1 + MP2):FFmpeg 组件表只开
+  `mpegps`,缺裸流 demuxer `mpegvideo`;`avformat_find_stream_info` 探测不到视频
+  codec → shim 判「没有视频轨」→ 回退系统栈/pl_mpeg 后没有 MP2。实测补
+  `mpegvideo` 后同一份 shim 解出 96.05s 音频。
+- 根因 2(桌面 `yu-movie-ffmpeg`):spawn 参数写死 `-an`,`take_audio` 恒返回
+  `None`,桌面所有影片静音。现另起 `-vn -f s16le -ac 2 -ar 48000` 进程,4s
+  有界队列背压,`take_audio` 按影片时钟 +200ms 交付;`hajiron/op.ypf` 实测
+  4s 窗口交付 4.20s / 40.3 万 i16。
+- 根因 3(Android 系统栈):`AndroidMovieHosts` 只在 `open` 失败时回退;出画面
+  但音轨建不了解码器时永久静音。现在 `auto` 优先级改为 **全量 FFmpeg 软解 →
+  MediaCodec → 内置 pl_mpeg**,只有 auto 有兜底;`media`/`ffmpeg`/`builtin`
+  强制选项失败不换后端。壳的「视频解码」拆成四项。
+- 构建:`tools/android/build-ffmpeg.sh` 改为全量组件(每 ABI 474 decoder /
+  353 demuxer),arm64 so 25M、x86_64 so 29M。
+- 音频选轨(2026-11-29 追补):libav 改为逐条音频轨预解码验证(600 包内
+  必须出样本),首选轨不可用自动换下一条;shim 暴露 present/ready/desc,
+  auto 在软解有画面但无可用音轨时再试 MediaCodec;系统栈也逐条试解码器。
+  探针:SV 111.04s、GIRLDORM 96.05s、hajiron 99.42s、WMA2 13.01s 均有样本;
+  Android x86_64 原生探针上 hajiron 4.73s/5s、GIRLDORM 4.46s/5s。
+- 验证:`cargo build --workspace --all-targets` 通过;`cargo check -p
+  yu-host-android --target aarch64-linux-android` 通过;`YURIS_SO_ONLY=1
+  tools/android/build.sh arm64-v8a x86_64` 通过;本地 release APK 重打通过
+  (Kotlin 编译成功,64M,含两个 ABI 的 so),随后推 tag 触发 CI 重刷发布包。
+
+## 成果 SAVE-FLUSH-SCOPE (2026-11-29) · SAVE 后释放块快照,修复 kidoku 跨文件污染
+
+- 根因:`SaveState::flush` / `save_mem` 写完只清 `staged_*`,没清
+  `reservations`;主存档的全局块(含 DNO=5 `@1180 Int[16,256]`)被原样写进
+  下一次 `SAVE[FILE=kidoku.sd]`。官方读档在 s194 第 475 行把 DNO=5 读进
+  `@6687 Int[800]` → 「格納先の変数の配列次元数が違います」。
+- 证据:干净启动 kidoku = 4 块(DNO 1001–1004);跑过主存档后 = 200 块;
+  官方 v555 样本 kidoku = 1 块。官方 `FUN_00469ac0(-1)` 写盘/内存存档后
+  释放块缓冲(原代码注释已写,实现漏了 `reservations`)。
+- 修法:`flush`/`save_mem` 成功后 `reservations.clear()`;同窗口重复 DNO
+  仍由 `staged_dnos` 拒绝。
+- 回归:`flush_releases_blocks_before_next_file` 新增;`cargo test -p yu-save`
+  (带 SDK0495/ERIS 样本)= 51 passed / 0 failed / 3 ignored。
+- 旧 `kidoku.sd` 需重新触发保存或删除后由内核重写。
+
+## 成果 README-COMPAT-NOTICE (2026-11-29) · 首屏补兼容性提醒(黄色警告框)
+
+- 两份 README 在 `</div>` 之后、「支持的补丁形式」上方新增 GitHub 原生
+  警告框 `> [!WARNING]`(渲染为黄色):说明 YU-RIS 版本繁多、版本号不足以
+  完全区分 ABI 与存档布局;存档与官方引擎大部分可互通,遇到无法使用或
+  存档异常欢迎提 issue(附 `yu-trace`);E-mote 家族因无非官方语料、
+  只能以官方 DLL 为 oracle,主线暂缓。
+- 黄色取证:GitHub Markdown API 渲染 `[!WARNING]` 得
+  `class="markdown-alert-warning"`;`global-*.css` 中该类的
+  `--fgColor-attention` / `--borderColor-attention-emphasis` = `#9a6700`,
+  底色 `--bgColor-attention-muted` = `#fff8c5`(浅色主题)。
+- 验证:`git diff --stat` 仅 README.md / README.en.md(+10 行);英文版
+  段落与中文版逐句对应。
+
+
+## 成果 MOVIE-WMA-AUDIO (2026-11-30) · 影片音频输出缓冲改为按需分配,修复 WMA2 大帧被丢弃导致的整片无声
+
+issue #5 的根因查明并修复:与解码器无关,是**音频输出缓冲的固定容量估算错误**。
+
+### 根因
+
+`shim.c` 的 `ye_movie_audio` 由调用方传入固定 `cap_i16`,超出即丢弃:
+
+```c
+if (max_i16 > cap_i16) { av_frame_free(&frame); return -2; }   // 帧已出队,丢了永久消失
+```
+
+而那个容量按「WMA 一包 ≤ 2048 帧」估算 —— 该假设对 48kHz 的 WMA2 **不成立**。
+用 ffprobe 逐帧统计真实影片(`nb_samples`):
+
+| 样本 | 音频 | 最大帧 | 需要 i16 | 旧 cap(16384) |
+|---|---|---|---|---|
+| 样本 A | wmav2 48000Hz | 30720 | 61440 | 不够 |
+| 样本 B | wmav2 48000Hz | 28672 | 57344 | 不够 |
+| 对照(mp3 44100Hz) | mp3 44100Hz | 1152 | 2304 | 够 |
+
+16384 i16 只能装 8192 采样,于是**绝大多数帧被当作「缓冲不够」丢弃**,且 Rust 侧
+`_ => break` 静默跳过、无日志。
+
+真机日志与该算式逐条吻合:两个样本分别交付 `2048 帧` 与 `32768 帧`,前者等于该文件
+里唯一那个 2048-sample 帧,后者恰好等于 4 个 8192-sample 帧之和 —— 只有「小帧漏过」
+能同时解释这两个数。对照:同一影片在桌面(ffmpeg 子进程后端)交付 1,570,368 帧、
+`under=0 drop=0`,同一份 `yu-sound` 环形缓冲与音量曲线,证明问题只在 Android 的
+shim 路径。
+
+### 修复(FFmpeg 标准流程)
+
+`swr_get_out_samples()` 给出精确上界,shim 据此 `av_realloc` 到「本次需要」与
+「已有容量」的较大者(只增不减,稳态零分配),缓冲由 shim 持有并通过出参指针交付。
+这是 mpv/VLC/ffplay 的同一套流程;**从此不存在「缓冲不够」这个失败态**。
+
+连带修正:`swr_get_out_samples() == 0` 是重采样器攒输入的正常态,原实现计入错误,
+现在返回 0;`abuf` 在 `ye_movie_close` 里 `av_freep`,无泄漏。
+
+**视频解码路径零改动**(`ye_movie_video`、帧队列、`pump` 循环、排空顺序均未触碰)。
+
+### 验证
+
+```
+# Android 目标(含 shim.c 重编译)
+export CC_aarch64_linux_android="<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
+export AR_aarch64_linux_android="<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+cargo check -p yu-movie-libav -p yu-host-android --target aarch64-linux-android --offline
+→ 通过,0 warning
+
+# 桌面回归(视频与音频同时验证)
+cargo test -p yu-engine --test movie_audio_log --offline → 1 passed
+```
+
+真机验收:WMA2 48kHz 影片由「整片无声(under=438236)」变为正常出声。
+
+### 附:上一轮回滚的教训
+
+2026-11-29 曾据一份外部审计清单重写解复用/解码队列(870 行),在真机上造成画面糊、
+卡顿、视频放不下去,已整体回滚。教训:**修 bug 与性能优化不得同批**,且像素/解码
+路径的改动必须在真机逐步验证。本轮只动音频输出缓冲一处。
+
+## 回滚记录 (2026-11-29) · movie-libav 队列重写整体回滚
+
+二次审计的整改(解复用/解码队列重写、按流冲刷、budget 模块)在真机上造成
+**画面糊、卡顿、视频放不下去**,已整体回滚到 v0.5.6(`c38e6f8`)。
+
+回滚根因(我引入的四个回归):
+1. `audio_starving` 用 shim 音频包队列深度判断 → 包一送进解码器队列就空,
+   判定恒真 → 读包不停 → 视频包队列长期打满。
+2. 视频队列满「丢最新」→ 队列满说明解码器没消化,丢最新等于扔掉下一帧要
+   显示的画面 → 糊/跳。
+3. RGBA scratch 复用 → 与 `-3`(实际尺寸 > 容器头)分支共享生命周期,
+   同一块内存按两种尺寸读写 → 画面错乱。
+4. 排空顺序改成「音频夹视频两侧」→ 每 tick 视频只排 8 帧、音频抢两轮。
+
+保留(仅日志,不改播放行为):
+- 音量行带实际振幅百分比(`(v/256)^2`,120 → 22%)
+- 交付量统计移到声音域守卫之外(`--no-sound` 下不再误报「全程未交付」)
+- 收尾日志三分支(有混音计数 / 声音域未挂载 / 全程未交付)
+- `Engine::drop` 结算未结束的播放(已在 v0.5.6 提交)
+
+未解决(另案):OP 结束后回主菜单时 `cmds=9828 / layers=1 / visible=1`
+持续 32 秒无恢复,属既存场景恢复问题,与影片音频无关。
+
+## 成果 MOVIE-AV-SYNC (2026-11-30) · 影片音画同步对齐 ffplay/mpv 模型 + 解码线程
+
+详细报告:`docs/movie-av-sync-report-2026-11-30.md`;
+分歧档案:`docs/divergences/DIV-AND-004-movie-av-sync.md`。
+
+### 根因链(真机日志 + ffplay/mpv 源码取证)
+
+1. **片头 1.8s 无音频**:ASF 把音频包排在 111 个视频包之后,旧喂包路径只有
+   一个 `pending` 槽,视频解码器被 3 帧 RGBA 队列背压时后面的包全读不出来。
+2. **音画不同步**:画面按墙钟呈现,音频要过「影片环 + 300ms 设备环」才出声。
+3. **时钟未生效**:Android 复合后端 `AndroidMovieHosts` 没转发新加的
+   `audio_written_pts`/`set_av_clock`,引擎误判无音轨回退墙钟(`时钟=无`)。
+4. **卡顿**:可听时钟直接取影片环水位,而混音线程按 60ms 一块抽环 → 时钟
+   60ms 阶梯,一次跳过 3~4 帧(`迟到丢帧` 持续增长)。
+5. **120fps 掉到 80**:1080p60 VC-1 软解 4~9ms + 每帧 8.3MB RGBA 拷贝/上传
+   都在 tick 线程,120fps 预算只有 8.3ms。
+
+### 修复
+
+- shim:按解复用顺序的**读前队列**(384 包/32MB),音频不再被视频背压堵住;
+  音视频 PTS 各自按 `AVStream.start_time` 归一(保留 85ms 片头偏移)。
+- 引擎:音频主时钟 `可听 = 已交付 PTS − 影片环 − 设备环`;时钟按 ffplay
+  `pts_drift` 模型**自由运行 + 5% 慢速校正**,消除 60ms 台阶;暂停冻结、
+  单调不回退、无音轨/音频 EOF 回退墙钟。
+- 解码搬到 **worker 线程**(ffplay `video_thread` 模型),有界共享队列;
+  tick 只取已解好的帧。
+- 帧缓冲复用:`take_frame` 移交像素所有权、`insert_rgba` 返回旧缓冲、
+  `recycle_frame_buffer` 交回 worker;1080p 稳态不再每帧分配/释放 8.3MB。
+- 影片音频环 2.7s → 10.9s、解码交付上限 2s → 8s,容得下启动突发。
+
+### 验证(真机 v30/v31,120fps)
+
+- 开播 → 首个 PCM:30505 → 30607(**102ms**;修复前 1835ms);
+- `[movie] 同步`:差 **−7ms**、`迟到丢帧=0`、`时钟=` 为数值;
+- `[ticksplit]`:tick 工作 **2~3ms**,`movie=` **0.0~0.1ms**(修复前 12~14ms);
+- 剩余 `total` 主要是 GPU `render`(5~15ms),已不属于影片路径。
+
+### 验证命令
+
+```bash
+adb pull "/storage/emulated/0/krkr/<game>/debug/yu-kernel.jsonl"
+grep -E "\[movie\] (同步|音频就绪|音频开播)|\[ticksplit\]" yu-kernel.jsonl | tail -40
+```
+
+## 成果 VFS-FILENO-LAYER (2026-11-30) · 读档场景号错位:目录合并改为底层优先
+
+### 现象
+
+官方读我们 555 样本的存档进入咖啡厅;我们读自己的/官方的都正常,官方读自己的也正常。
+
+### 根因
+
+- 存档 DNO11 的 `@1019` = `es.SCENARIO.FILENO.GET` 的目录下标(当前剧本文件号)。
+- 基础包 `sc.ypf` 的 `scenario` 表 220 条:咖啡厅 215、序章 218;
+  `update2.ypf` 只有 217 条(缺 `start.txt`/`00_tr.txt`/`scenario_start.txt`),
+  序章 215。
+- `Mount::list` 按上层优先合并,update2 的 217 条整体排前,我们存 215;
+  官方按基础包顺序查 215 = 咖啡厅。
+
+### 修复
+
+- `Mount::list`:先上层→下层判定遮蔽,再底层→上层合并;首次出现的名字保持
+  底层位置,后挂同名项只覆写元数据,新名字追加末尾。
+- 通用规则,无游戏特化;单包 2xx/4xx 不受影响,多层游戏按官方语义纠正。
+
+### 验证
+
+- 真实包枚举:`215 4_har_1002.txt` / `218 0_op_0001.txt` / `total 220`;
+- 修复版新档 `save00005.sd` DNO11=**218**,官方读 5 号槽进序章;
+- `cargo test -p yu-vfs --lib` 55 passed;`cargo build --workspace --all-targets` 通过。
+
+## 成果 MOVIE-FEED-WATERMARK (2026-11-30) · 影片音频喂包按自身水位,修复 OP 爆音/卡顿
+
+### 现象
+
+真机播 `op_c.ypf` 两次爆音+卡顿;OP 为 MP4(H.264 1080p30 + MP3 44.1k 立体声),
+不是容器/编码问题。
+
+### 根因
+
+- `movie-libav` 的 `pump` 原来只用**视频帧队列**的 lead(`target+0.35s`)决定
+  是否 `ye_movie_feed`;音频解码被视频节奏卡住。
+- 影片音频环初值 10.8s,随后约 0.76s/s 净流失;约 14s 后只剩 0.13s(欠载),
+  混音补静音/断点 = 爆音;随后 2s 内回填 13.5s,音频时钟前跳,29 帧视频
+  迟到 >100ms 被丢 = 卡顿。
+- ffprobe:OP 视频包/音频包正常交错(连续音频包最多 4 个 / 78ms),排除容器。
+
+### 修复
+
+- `pump` 增加音频独立水位 `AUDIO_FEED_LEAD_SECONDS=2.0s`:有音轨且未 EOF 时,
+  音频解码端不到 `target+2s` 就继续喂;视频包留在 shim 有界 packet queue
+  (384 包 / 32MB)等视频解码器 EAGAIN 解除。
+- 视频帧队列上限(32MB / 12 帧)不变;无音轨/音频 EOF/暂停/seek 均回退原路径。
+
+### 验证
+
+- 修复前:54.2s 环 0.13s → 56.2s 回填 11.28s、迟到丢帧 +29;70.2s 环 0.34s →
+  72.2s 回填 11.77s、丢帧 +28。
+- 修复后真机同一 OP:49 条 `[movie] 同步`(t≈3–99s),`已写−可听` 稳态
+  **~0.95s**(结尾 0.648s),`迟到丢帧` **31 全程不变**;主人确认听感正常。
+- `cargo test -p yu-engine --test movie_audio_log` 通过;Android arm64 debug
+  APK 构建/安装通过。
+
+
+## 成果 COMPAT-MODE (2026-12-01) · 新增跨平台数据兼容模式,第三方补丁包不再被索引哈希挡在启动前
+
+### 现象
+
+西语翻译补丁(仅 `bn.ypf`,无 exe)在官方引擎可启动;本内核报
+`Fatal[table.missing] ... caused by: Unimplemented[vfs.ypf.checksum]`,
+卡在 `ysbin/yst00148.ybn`。
+
+### 根因
+
+- 补丁包结构完全可解析:YPF v0x1F4、238 条、Meta22、名字 key 0xC9、索引在
+  0x29DA 闭合;解压出的脚本是合法 `YSTB+`。
+- 逐条核对索引 `payloadHash`:只有 7 条系统脚本(`yscfg/yst/yse/yst_list/ysc/ysv/ysl`,
+  翻译不会改动)与存储字节 murmur2 相等;231 条场景脚本全部失配。
+- 索引里存的应是**原版负载**的哈希 —— 补丁工具替换了负载却没重算索引
+  (或刻意保留)。官方 exe 未随补丁分发,说明官方读取路径不据此拒绝启动;
+  本内核把失配直接判为 Fatal `Unimplemented`,比官方严格。
+
+### 修复
+
+- `yu-vfs`:新增 `ChecksumPolicy { Strict, Loose }` 与
+  `YpfSource::open_with_policy`;宽松模式失配只告警(每数据源首个 warn,
+  其余 debug),读取补丁后的真实字节。`YpfSource::open` 保持严格默认。
+- `yu-engine`:新增 `CompatMode { Auto, Strict, Loose }`(唯一取值解析,
+  CLI/Android 共用);`EngineOptions.compat` 跨平台参数;`Project` 携带校验
+  策略,`open_source()`/`mount()`/密钥/补丁识别等全部出口自动继承。
+  `Auto` = 先严格 boot,失败再宽松 boot,哪个能启动用哪个。
+- 宿主接入:CLI `--compat-mode`(run/desktop/serve)、Android JSON
+  `compat_mode` + Intent extra + 设置界面 + Tyranor schema;文档同步
+  `docs/cross-platform.md`、`android/NATIVE_API.md`、`crates/yu-cli/README.md`。
+
+### 验证
+
+- 真实补丁包(`<games>` 之外的 `Kanojo.patch.spanish.zip` → `bn.ypf`):
+  - `--compat-mode strict`:复现原错误(checksum 0xa4320698 != 0xa9c50482);
+  - `--compat-mode loose` / `auto`:boot 通过,headless 渲染 1 帧成功
+    (`viewport 1152x720`, `rgba sha256 5093c7d6…`),仅缺 `cgsys` 资产(未随补丁提供);
+  - 启动日志:`[boot] compat-mode: requested=auto resolved=loose checksum-policy=Loose`。
+- `cargo test -p yu-vfs`:55 lib + 16 equivalence + 15 其他,全通过
+  (新增 `payload_hash_mismatch_is_tolerated_in_loose_mode`);
+- `cargo test -p yu-engine --lib compat_mode`:通过;
+- `cargo build --workspace --all-targets`:通过;
+- Android `gradle --offline --no-daemon :app:compileDebugKotlin` 与
+  `:app:compileDebugJavaWithJavac`:BUILD SUCCESSFUL。
+
+## 成果 MOVIE-FFPLAY-ALIGN (2026-12-01) · 影片解复用/解码/音频环按 ffplay 重构,呈现保留真机语义
+
+### 背景
+
+0.5.7 的影片修复只对齐了半套 ffplay:单 worker、单包队列、应用环水位当
+时钟、迟到帧全丢。Girls' Dorm(ASF/VC-1 720p60 + WMAv2)加速、
+Sacrifice(ASF/VC-1 1080p60 + WMA Pro 44.1k)黑屏有声。
+
+### 修复
+
+- `movie-libav`:demux/video/audio 三线程;per-stream PacketQueue
+  (15MB / 25 包 / 1s 水位,暂停也预取);视频帧队列按 32MB 预算
+  `clamp(2,12)`(1080p 约 4 帧);
+  PCM 队列 8s;呈现保留 0.5.7 语义(tick 推进到点帧、只保留最新,
+  超过 100ms 计迟到),不引入 ffplay `frame_timer` 的逐帧延迟。
+- `shim.c`:PTS 直接使用容器值,不再按 `AVStream.start_time` 逐流归零;
+  无 PTS 时按 ffplay `next_pts`,仍未知返回 NAN(不伪造 0/30fps);
+  动态分辨率变大时暂存已解码帧(`-3` 不丢帧);删除死字段/预检。
+- `yu-sound/yu-engine`:可听位置 = 环读头 PTS(`end_pts − len/rate`) −
+  设备延迟;两次读头推进之间按墙钟外推,读头推进只修误差的 5%,
+  失锁 >250ms 才硬对齐;按环剩余空间向后端背压;音频未就绪时主时钟
+  NAN,只有无音轨才回退墙钟。
+- `pl_mpeg`/`MediaCodec`:实现 `take_audio_limited`,不再一次灌满环。
+
+### 验证
+
+- `cargo check -p yu-engine`:通过;
+  `cargo check -p yu-movie-libav -p yu-movie-plmpeg -p yu-movie-android
+  --target aarch64-linux-android`:通过;
+- Android debug APK(`org.yuris.kernel.debug`,0.5.7-test-dev):
+  arm64-v8a + x86_64 构建成功;
+- Android 10 x86_64 模拟器:`examples/probe_libav.rs` 直接驱动
+  `LibavMovieHost`,模拟 10.9s 环 + 设备消费 + 可听 PTS 主时钟:
+
+| 样本 | 容器/编码 | 分辨率/帧率 | 结果 |
+|---|---|---|---|
+| `sacrifice_op8.asf` | ASF/VC-1 + WMA Pro | 1920x1080 / 30(容器标 59.94 场频) | 240 帧/8s,0 丢帧,音频 44.1k |
+| `girldorm8.asf` | ASF/VC-1 + WMAv2 | 1280x720 / 30(容器标 60 场频) | 240 帧/8s,0 丢帧,音频 48k |
+| `vc1_wmav2.wmv` | ASF/VC-1 + WMAv2 | 1920x1080 / 30 | 240 帧/8s,0 丢帧,音频 48k |
+| `kuro_full8.wmv` | ASF/VC-1 + WMA Pro | 1280x960 / 30 | 240 帧/8s,0 丢帧,音频 44.1k |
+| `wmv3_wmav2.wmv` | ASF/WMV3 + WMAv2 | 1920x1080 / 60 | 480 帧/8s,0 丢帧 |
+| `mpeg1_mp2.mpg` | MPEG-PS/MPEG-1 + MP2 | 1920x1080 / 30 | 239 帧/8s,0 丢帧,音频 48k |
+| `h264_aac_mp4.mp4` | MP4/H.264 + AAC | 800x600 / 30 | 209 帧/7s,0 丢帧,音频 44.1k |
+| `h264_aac_mono.mp4` | MP4/H.264 + AAC 单声道 | 1280x720 / 30 | 193 帧/7s,0 丢帧,6.5s EOF 正常 |
+| `h264_mp3.mp4` | MP4/H.264 + MP3 | 800x600 / 30 | 209 帧/7s,0 丢帧,音频 44.1k |
+
+- `sacrifice_op8.asf` 与 `girldorm8.asf` 分别是 issue #5 里 Sacrifice 的
+  OP(`op.ypf`)和 Girls' Dorm 本地化影片(`Movie01_en.ypf`),这两个
+  `.ypf` 实际就是裸 ASF。
+- 首帧 19~38ms;视频 `last_pts` 与模拟可听 PTS 稳态差 ≤ 一帧
+  (Girls' Dorm 约 40ms,Sacrifice 约 16~20ms);
+  初始欠载 205~536 帧(约 5~12ms,首块 PCM 到达前)。
+
+### 其他播放器/后端对照(同一组样本,Android 10 x86_64)
+
+| 后端/播放器 | MP4 H.264+AAC | MPEG-PS/MPEG-1 | ASF/VC-1+WMA |
+|---|---|---|---|
+| `libav`(本内核 auto 首选) | ok | ok | ok |
+| MediaCodec(系统栈) | ok(2/2) | 容器打不开 | 容器打不开 |
+| `pl_mpeg`(内置兜底) | 容器打不开 | ok(1080p 很慢) | 容器打不开 |
+| ffplay 9.0.1(桌面参考) | ok | ok | ok |
+| Android 相册 | 启动 `MovieActivity` | 无 Activity | 无 Activity |
+
+- 结论:YU-RIS 5xx 的 ASF/VC-1/WMA 只有 libav 路由能播;设置里的
+  `system` 路由会丢掉 5xx OP/ED,`auto`(libav 优先)必须保持默认。
+- MediaCodec 探针按 tick 取当前帧,`frames` 会计重复帧,不用于帧率结论;
+  MP4 能打开/出帧/出 PCM 是结论。
+- `pl_mpeg` 的 1080p MPEG-1 在桌面探针 2s 只换了 6 帧(纯 Rust 解码),
+  只适合兜底,不是性能路径。
+- 未做:真机设备延迟标定、暂停/恢复真机、完整游戏工程播放。
+
+### 复现
+
+```bash
+cargo build -p yu-movie-libav --example probe_libav \
+  --target x86_64-linux-android --release
+adb push target/x86_64-linux-android/release/examples/probe /data/local/tmp/
+adb shell /data/local/tmp/probe /data/local/tmp/movies/op.wmv 8
+```

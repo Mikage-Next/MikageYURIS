@@ -58,6 +58,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use yu_log::{code, Boundary, Diag};
 
@@ -701,11 +702,25 @@ pub struct YpfParseStats {
     pub compressed_entries: usize,
 }
 
+/// 存储负载校验策略(引擎「兼容模式」在 VFS 层的落点)。
+///
+/// 第三方补丁包(如翻译补丁)常见做法是只替换负载、不重算索引里的
+/// `payloadHash`;官方引擎实测不因此拒绝启动。严格模式保留本仓库旧行为
+/// (失配 = `Unimplemented`),宽松模式降级为告警并继续读取。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChecksumPolicy {
+    /// 索引校验失配 = Fatal `Unimplemented`(默认,旧行为)。
+    #[default]
+    Strict,
+    /// 索引校验失配只告警,继续读取(补丁包/改包)。
+    Loose,
+}
+
 /// `.ypf` 数据源。
 pub struct YpfSource {
     path: PathBuf,
     codec: Codec,
-    /// 封包在文件内的起点(独立 `.ypf` = 0;EXE 内嵌 = YPF 魔数偏移)。
+    /// 封包在文件内的起始偏移(独立 `.ypf` = 0;EXE 内嵌 = YPF 魔数偏移)。
     base_offset: u64,
     header: YpfHeader,
     dialect: YpfDialect,
@@ -716,14 +731,38 @@ pub struct YpfSource {
     /// `HashMap`(与 `DirSource.files` 同口径)。`LookupKey` 实现
     /// `Borrow<[u8]>`,按原始字节查也行。
     lookup: HashMap<LookupKey, usize>,
+    /// ASCII 大小写不敏感回退表(值 `None` = 同小写名有多个条目,拒绝猜)。
+    ///
+    /// 证据:0.290 `<merichri>` 的 productlib 脚本请求
+    /// `cgsys/logo/logo_R`,而 `cgsys.ypf` 里只有 `logo_r.png`;官方
+    /// Windows 引擎按大小写不敏感命中(标题中间的漩涡可见),内核旧实现
+    /// 精确比较 ⇒ 该层空、logo 中间缺一块。
+    lookup_ci: HashMap<Vec<u8>, Option<usize>>,
     tree: DirTree,
     file: Mutex<File>,
     warnings: Vec<Diag>,
+    /// 负载校验策略(见 [`ChecksumPolicy`])。
+    checksum_policy: ChecksumPolicy,
+    /// 宽松模式下首个失配已按 warn 留痕;后续同类降为 debug,避免
+    /// 补丁包(常见数百条)把启动日志刷满。
+    loose_warned: AtomicBool,
 }
 
 impl YpfSource {
     /// 打开并解析一个封包(只读索引;数据在 `open` 时按偏移随机读)。
+    ///
+    /// 默认严格校验;需要容忍第三方补丁包的旧索引哈希时用
+    /// [`Self::open_with_policy`]。
     pub fn open(path: impl AsRef<Path>, codec: Codec) -> Result<Self, Diag> {
+        Self::open_with_policy(path, codec, ChecksumPolicy::Strict)
+    }
+
+    /// 按显式校验策略打开封包。
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        codec: Codec,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<Self, Diag> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path).map_err(|e| io_error(&path, e))?;
         let total_len = file.metadata().map_err(|e| io_error(&path, e))?.len();
@@ -752,7 +791,7 @@ impl YpfSource {
                 )));
         };
         let file_len = total_len - base_offset;
-        Self::open_in(path, file, base_offset, file_len, codec)
+        Self::open_in(path, file, base_offset, file_len, codec, checksum_policy)
     }
 
     /// Opens a pack stored as is inside another file, at `offset` and
@@ -763,6 +802,17 @@ impl YpfSource {
         len: u64,
         codec: Codec,
     ) -> Result<Self, Diag> {
+        Self::open_range_with_policy(path, offset, len, codec, ChecksumPolicy::Strict)
+    }
+
+    /// [`Self::open_range`] with an explicit checksum policy.
+    pub fn open_range_with_policy(
+        path: impl AsRef<Path>,
+        offset: u64,
+        len: u64,
+        codec: Codec,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<Self, Diag> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path).map_err(|e| io_error(&path, e))?;
         let total_len = file.metadata().map_err(|e| io_error(&path, e))?.len();
@@ -771,7 +821,7 @@ impl YpfSource {
                 .at_data(path_bytes(&path), offset)
                 .with_detail(format!("pack range {offset:#x}+{len:#x} beyond the file")));
         }
-        Self::open_in(path, file, offset, len, codec)
+        Self::open_in(path, file, offset, len, codec, checksum_policy)
     }
 
     fn open_in(
@@ -780,6 +830,7 @@ impl YpfSource {
         base_offset: u64,
         file_len: u64,
         codec: Codec,
+        checksum_policy: ChecksumPolicy,
     ) -> Result<Self, Diag> {
         let mut head = [0u8; HEADER_LEN];
         file.seek(SeekFrom::Start(base_offset))
@@ -875,6 +926,18 @@ impl YpfSource {
             }
             tree.insert_file(&info.normalized, info.uncompressed_size as u64)?;
         }
+        // 大小写不敏感回退:官方 Windows 引擎的文件名比较不区分大小写。
+        // 同小写名出现多条时置 `None`,查找拒绝猜(仍可用精确名命中)。
+        let mut lookup_ci: HashMap<Vec<u8>, Option<usize>> = HashMap::new();
+        for (idx, info) in entries.iter().enumerate() {
+            let key = info.normalized.as_bytes().to_ascii_lowercase();
+            match lookup_ci.get_mut(&key) {
+                Some(slot) => *slot = None,
+                None => {
+                    lookup_ci.insert(key, Some(idx));
+                }
+            }
+        }
 
         Ok(Self {
             path,
@@ -892,14 +955,27 @@ impl YpfSource {
             stats,
             entries,
             lookup,
+            lookup_ci,
             tree,
             file: Mutex::new(file),
             warnings,
+            checksum_policy,
+            loose_warned: AtomicBool::new(false),
         })
     }
 
     pub fn header(&self) -> &YpfHeader {
         &self.header
+    }
+
+    /// 精确名优先;未命中时按 ASCII 大小写不敏感回退(官方 Windows 语义)。
+    fn entry_index(&self, path: &LookupKey) -> Option<usize> {
+        self.lookup.get(path).copied().or_else(|| {
+            self.lookup_ci
+                .get(&path.as_bytes().to_ascii_lowercase())
+                .copied()
+                .flatten()
+        })
     }
 
     /// 封包在文件内的起点(独立 `.ypf` = 0;EXE 内嵌 = YPF 魔数偏移)。
@@ -961,7 +1037,8 @@ impl YpfSource {
     /// 校验存储负载的索引校验值,算法由 profile 决定:
     /// 0.495 = MurmurHash2,v<479 = Adler32(REA/真包实证)。
     ///
-    /// 不匹配时显式 `Unimplemented`,不猜「多段续读」。
+    /// 严格模式失配时显式 `Unimplemented`,不猜「多段续读」;宽松模式
+    /// (第三方补丁包保留原版索引哈希)只告警并继续。
     fn verify_payload_hash(&self, entry: &YpfEntryInfo, stored: &[u8]) -> Result<(), Diag> {
         let actual = entry.data_hash_alg.hash(stored);
         if actual == entry.payload_hash {
@@ -985,14 +1062,49 @@ impl YpfSource {
                 return Ok(());
             }
         }
+        let hashes = format!(
+            "stored payload {} {actual:#010x} / xxh32 {xxh:#010x} != index {:#010x}",
+            entry.data_hash_alg.as_str(),
+            entry.payload_hash
+        );
+        if self.checksum_policy == ChecksumPolicy::Loose {
+            // 补丁包常见:索引仍是原版负载的哈希,官方引擎不据此拒绝启动。
+            // 首个失配 warn(种子),后续降 debug —— 一个 200+ 条的补丁包
+            // 全喊 warn 会把启动日志淹掉。每个 `YpfSource` 各自计数:
+            // boot 期间会按用途打开多个独立数据源。
+            let name = String::from_utf8_lossy(&entry.name);
+            if !self.loose_warned.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    target: "yu-vfs",
+                    "{}: {} (entry `{}` at {:#x}); compat-mode=loose: accepting patched payload \
+                     (further mismatches log at debug)",
+                    self.path.display(),
+                    hashes,
+                    name,
+                    entry.data_offset
+                );
+            } else {
+                log::debug!(
+                    target: "yu-vfs",
+                    "{}: {} (entry `{}` at {:#x}); compat-mode=loose: accepting",
+                    self.path.display(),
+                    hashes,
+                    name,
+                    entry.data_offset
+                );
+            }
+            return Ok(());
+        }
         Err(Diag::unimplemented(code::vfs::YPF_CHECKSUM, Boundary::Data)
             .at_data(entry.name.clone(), entry.data_offset)
             .with_detail(format!(
-                "stored payload {} {actual:#010x} / xxh32 {xxh:#010x} != index {:#010x}; \
-                 engine multi-segment fallback is unimplemented",
-                entry.data_hash_alg.as_str(),
-                entry.payload_hash
+                "{hashes}; engine multi-segment fallback is unimplemented"
             )))
+    }
+
+    /// 当前负载校验策略(诊断/宿主留痕用)。
+    pub fn checksum_policy(&self) -> ChecksumPolicy {
+        self.checksum_policy
     }
 }
 
@@ -1023,7 +1135,7 @@ impl DataSource for YpfSource {
     /// 前者需要 zlib 从头部完整解码,后者本来就等于整读。两种情况都保留
     /// `verify_payload_hash` 的完整校验语义,不会「假装校验过」。
     fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
-        let Some(&idx) = self.lookup.get(path) else {
+        let Some(idx) = self.entry_index(path) else {
             return Err(missing(path, self.source_name()));
         };
         let entry = &self.entries[idx];
@@ -1060,7 +1172,7 @@ impl DataSource for YpfSource {
     }
 
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
-        let Some(&idx) = self.lookup.get(path) else {
+        let Some(idx) = self.entry_index(path) else {
             return Err(missing(path, self.source_name()));
         };
         let entry = &self.entries[idx];
@@ -1088,7 +1200,7 @@ impl DataSource for YpfSource {
     }
 
     fn exists(&self, path: &LookupKey) -> bool {
-        self.lookup.contains_key(path)
+        self.entry_index(path).is_some()
     }
 
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
@@ -1149,7 +1261,11 @@ impl Candidate {
     fn reject_detail(&self) -> String {
         match &self.reject {
             Some((at, reason)) => format!("{reason} (at {at:#x})"),
-            None => "index closed but candidate is not usable".to_string(),
+            None => format!(
+                "index closed but candidate is not usable (name hashes {}/{})",
+                self.name_hash_matches,
+                self.entries.len()
+            ),
         }
     }
 }
@@ -1458,6 +1574,7 @@ fn parse_index(
     let mut type_counts: BTreeMap<u8, usize> = BTreeMap::new();
     let mut bad_compression = None;
     let mut reject: Option<(usize, String)> = None;
+    let mut zero_padded = false;
 
     for i in 0..entry_count as usize {
         let Some(head) = pos.checked_add(5) else {
@@ -1575,14 +1692,28 @@ fn parse_index(
     }
 
     if reject.is_none() && pos != block.len() {
-        reject = Some((
-            pos,
-            format!(
-                "index walk ended at {pos:#x}, expected {:#x} (delta {})",
-                block.len(),
-                block.len() as i64 - pos as i64
-            ),
-        ));
+        // 0.290 商业重打包样本(`<game-290b>/pac/cgsys.ypf`)的索引块
+        // 末尾有 2 字节 0 对齐填充:1940 条全部走完后 `pos = 0x1aeec`,
+        // 头部声明的索引长度是 `0x1aeee`,余下 2 字节全 0,紧随其后
+        // 就是 PNG 负载(`89 50 4e 47`)。条目数已经走满,零填充不
+        // 构成伪条目;只允许 <=7 字节的全零尾巴,其它 delta 仍拒绝。
+        let tail = &block[pos..];
+        let zero_padding = entries.len() == entry_count as usize
+            && !tail.is_empty()
+            && tail.len() <= 7
+            && tail.iter().all(|&b| b == 0);
+        if zero_padding {
+            zero_padded = true;
+        } else {
+            reject = Some((
+                pos,
+                format!(
+                    "index walk ended at {pos:#x}, expected {:#x} (delta {})",
+                    block.len(),
+                    block.len() as i64 - pos as i64
+                ),
+            ));
+        }
     }
 
     // 名字解码与哈希校验:即便字段被拒,已解析条目的哈希命中仍是
@@ -1615,7 +1746,7 @@ fn parse_index(
         index_len: block.len(),
         entries,
         consumed: pos.saturating_sub(skip),
-        closed: pos == block.len() && reject.is_none(),
+        closed: (pos == block.len() || zero_padded) && reject.is_none(),
         name_hash_matches,
         name_key,
         type_counts: type_counts.into_iter().collect(),

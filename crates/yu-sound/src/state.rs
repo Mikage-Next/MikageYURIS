@@ -609,6 +609,18 @@ impl SoundState {
             .push(info.sample_rate, info.channels, samples);
     }
 
+    /// 追加影片音频并记录块末端源 PTS(秒);可听位置由读头 PTS 反推。
+    pub fn movie_audio_push_with_pts(
+        &mut self,
+        info: yu_rt::event::MovieAudioInfo,
+        samples: &[i16],
+        end_pts: Option<f64>,
+    ) {
+        self.movie
+            .get_mut()
+            .push_with_pts(info.sample_rate, info.channels, samples, end_pts);
+    }
+
     /// `MOVIE[VOLUME]`(0..256)。
     pub fn movie_audio_set_volume(&mut self, volume: i64) {
         self.movie.get_mut().set_volume(volume);
@@ -634,6 +646,30 @@ impl SoundState {
     #[must_use]
     pub fn movie_audio_queued_frames(&self) -> usize {
         self.movie.borrow().queued_frames()
+    }
+
+    /// 影片环剩余可写源帧数(引擎用它限制一次 `take_audio` 的量,
+    /// 避免环满后丢最旧样本导致可听时钟前跳)。
+    #[must_use]
+    pub fn movie_audio_free_frames(&self) -> usize {
+        self.movie.borrow().free_frames()
+    }
+
+    /// 影片环读头的可听源 PTS(秒);`None` = 无影片音频/未记录 PTS。
+    #[must_use]
+    pub fn movie_audio_audible_pts(&self) -> Option<f64> {
+        self.movie.borrow().audible_pts()
+    }
+
+    /// 影片音频的 `(源采样率, 设备输出采样率)`(任一为 0 = 尚无该侧信息)。
+    ///
+    /// 引擎用它打「源 ↔ 设备」对照行:两者不等即在重采样,是「同一部片
+    /// 有些人有声音、有些人没有」的头号嫌疑(issue #5:48000 源 / 44100
+    /// 设备,而两端此前从不出现在同一行日志里)。
+    #[must_use]
+    pub fn movie_audio_rates(&self) -> (u32, u32) {
+        let movie = self.movie.borrow();
+        (movie.rate(), movie.out_rate())
     }
 
     /// 取走自上次调用以来的解码增量(逐帧记账)。

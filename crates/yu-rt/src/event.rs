@@ -593,12 +593,45 @@ pub trait MovieHost {
 
     /// 取本 tick 应显示的帧;`now_ms` 是宿主单调时钟(同一条时间轴即可)。
     ///
-    /// 返回 `None` = 还没有画面(未播放/未打开)。暂停时应返回最后一帧
-    /// (官方 `MOVIE[PLAY=0]` 停止后画面仍在,直到 `MOVIEEND`)。
+    /// 返回 `None` = 本 tick 没有新画面(未播放/未打开,或画面未变化)。
+    /// 画面未变化时调用方保留上一帧纹理,不必重传。
+    /// 暂停时应保持最后一帧可见(官方 `MOVIE[PLAY=0]` 停止后画面仍在,
+    /// 直到 `MOVIEEND`)。
     /// 默认不产帧(后端只做控制、不做呈现时使用)。
     fn frame(&mut self, _now_ms: u64) -> Option<MovieFrame<'_>> {
         None
     }
+
+    /// 取本 tick 应显示的帧并**移交像素所有权**(默认实现拷贝一份)。
+    ///
+    /// 影片帧是 8.3MB 级(1080p RGBA);后端能移动缓冲时覆写本方法,
+    /// 避免每帧一次大拷贝。返回值与 [`Self::frame`] 的语义一致:
+    /// `None` = 画面未变化。
+    fn take_frame(&mut self, now_ms: u64) -> Option<(u32, u32, Vec<u8>)> {
+        let frame = self.frame(now_ms)?;
+        Some((frame.width, frame.height, frame.rgba.to_vec()))
+    }
+
+    /// 归还一块已不再使用的帧缓冲(默认丢弃)。
+    ///
+    /// 引擎在纹理上传完成后调用;后端可把它放回复用池,下一帧直接写,
+    /// 避免每帧 8.3MB 的分配/释放。
+    fn recycle_frame_buffer(&mut self, _rgba: Vec<u8>) {}
+
+    /// 已交付到声音域的音频末端 PTS(秒;影片时间轴)。
+    ///
+    /// 音画同步的主时钟来源:引擎按
+    /// `已写 PTS − (影片环 + 设备环)` 得到"此刻可听的音频位置",
+    /// 画面跟随它呈现(ffplay/mpv 的 audio-master 模型)。
+    /// `None` = 本片无可用音轨 ⇒ 调用方回退墙钟。
+    fn audio_written_pts(&self) -> Option<f64> {
+        None
+    }
+
+    /// 引擎每 tick 注入"当前可听音频位置"(毫秒,影片时间轴)。
+    ///
+    /// `None` = 无音频,按墙钟呈现。后端应冻结暂停时刻、保持单调不回退。
+    fn set_av_clock(&mut self, _clock_ms: Option<u64>) {}
 
     /// 取走自上次调用以来解码的影片音频(交错 i16,`info.channels` 声道)。
     ///
@@ -607,6 +640,18 @@ pub trait MovieHost {
     /// 振幅 = `(v/256)^2`)与设备格式混音。默认不产音频。
     fn take_audio(&mut self, _out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
         None
+    }
+
+    /// 同 [`Self::take_audio`],但最多移交 `max_frames` 个**源帧**。
+    ///
+    /// 引擎用影片环剩余空间做背压,避免环满时 `MovieAudio::push` 丢最旧
+    /// 样本、导致读头 PTS 前跳。默认实现忽略上限(后端不支持分帧交付)。
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        _max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
+        self.take_audio(out)
     }
 
     /// 实际生效的后端标签(诊断/状态用;选择器会返回被选中的那一个)。
@@ -739,6 +784,15 @@ pub trait SaveHost {
 
     /// `SAVE[FILE="x"]` 刷盘(写文件头 + 偏移表 + 全部预约块)。
     fn flush(&mut self, file: &str) -> Result<(), Diag>;
+
+    /// 当前写盘布局允许的 `SAVE/LOAD` DNO 上限。
+    ///
+    /// 现代块表按 0.495 手册 `1..=1024`;旧式记录容器(0.263)没有偏移表,
+    /// 官方存档界面实际使用 1301..1307 / 2010 号元数据块,宿主返回更高
+    /// 上限。缺省保持 1024,未知布局不放宽。
+    fn dno_limit(&self) -> u32 {
+        1024
+    }
 
     /// `SAVEEND[]` 丢弃全部未刷盘预约。
     fn save_end(&mut self);

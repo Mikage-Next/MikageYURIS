@@ -178,7 +178,8 @@ class GlobalSettingsState(context: Context) {
     }
 
     fun setFontPath(path: String) {
-        update { it.copy(fontPath = path, fontFamily = File(path).name) }
+        // 文件名不是 family;留空让内核从字体字节读真实 family。
+        update { it.copy(fontPath = path, fontFamily = "") }
     }
 
     fun setFontFamily(name: String) {
@@ -201,6 +202,7 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
     var showGpu by remember { mutableStateOf(false) }
     var showFps by remember { mutableStateOf(false) }
     var showMovie by remember { mutableStateOf(false) }
+    var showCompat by remember { mutableStateOf(false) }
     var showPatch by remember { mutableStateOf(false) }
     var showCodec by remember { mutableStateOf(false) }
     var showLanguage by remember { mutableStateOf(false) }
@@ -269,6 +271,12 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
                             )
                         },
                     )
+                    SettingsDivider()
+                    SwitchRow(
+                        t("强制字体"),
+                        t("传入字体会覆盖存档中选择的字体"),
+                        settings.fontLock,
+                    ) { state.update { s -> s.copy(fontLock = it) } }
                     SettingsDivider()
                     Text(
                         t("推荐导入等宽字体;单个游戏需要换字体时,在游戏详情页覆盖即可。"),
@@ -385,6 +393,12 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
                         label = t("视频解码"),
                         value = movieLabel(settings.movieBackend),
                         onClick = { showMovie = true },
+                    )
+                    SettingsDivider()
+                    DropdownRow(
+                        label = t("兼容模式"),
+                        value = compatLabel(settings.compatMode),
+                        onClick = { showCompat = true },
                     )
                     SettingsDivider()
                     DropdownRow(
@@ -507,12 +521,26 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
             title = t("视频解码"),
             options = listOf(
                 "auto" to t("自动(推荐)"),
+                "media" to t("系统媒体解码(硬解)"),
+                "ffmpeg" to t("外置 FFmpeg(软解)"),
                 "builtin" to t("内置(MPEG-1)"),
-                "external" to t("外置(设备 MediaCodec)"),
             ),
             selected = settings.movieBackend,
             onDismiss = { showMovie = false },
             onSelect = { state.update { s -> s.copy(movieBackend = it) } },
+        )
+    }
+    if (showCompat) {
+        ChoiceDialog(
+            title = t("兼容模式"),
+            options = listOf(
+                "auto" to t("自动模式(推荐)"),
+                "loose" to t("兼容模式"),
+                "strict" to t("严格模式"),
+            ),
+            selected = settings.compatMode,
+            onDismiss = { showCompat = false },
+            onSelect = { state.update { s -> s.copy(compatMode = it) } },
         )
     }
     if (showPatch) {
@@ -600,8 +628,15 @@ private fun patchLabel(value: String): String = when (value) {
 
 private fun movieLabel(value: String): String = when (value) {
     "builtin" -> t("内置(MPEG-1)")
-    "external" -> t("外置(设备 MediaCodec)")
+    "media" -> t("系统媒体解码(硬解)")
+    "ffmpeg" -> t("外置 FFmpeg(软解)")
     else -> t("自动(推荐)")
+}
+
+private fun compatLabel(value: String): String = when (value) {
+    "loose" -> t("兼容模式")
+    "strict" -> t("严格模式")
+    else -> t("自动模式(推荐)")
 }
 
 private fun codecLabel(value: String): String = when (value) {

@@ -52,6 +52,10 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod logging;
+// 外置影片后端组合(MediaCodec 优先 + FFmpeg 软解兜底);只有 Android
+// 目标链接 libav* 静态库。
+#[cfg(target_os = "android")]
+mod movie;
 pub mod present;
 pub mod sound;
 
@@ -60,7 +64,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use yu_backend_wgpu::GpuBackend;
-use yu_engine::engine::{Backend, BlockCodec, Engine, EngineOptions};
+use yu_engine::engine::{Backend, BlockCodec, CompatMode, Engine, EngineOptions};
 use yu_engine::host_ui::{
     self, HostAlertQueue, HostDialog, HostDialogAnswer, HostDialogSource, HOST_DIALOG_ID_BASE,
 };
@@ -588,6 +592,25 @@ pub fn init_session(
     init_session_with_fonts(data_root, save_root, entry, Vec::new(), None)
 }
 
+/// 外置影片后端的具体实现路由(JSON `movie_backend` 的扩展取值)。
+///
+/// 壳里把「系统媒体解码(MediaCodec)」与「外置 FFmpeg(软解)」拆成两个
+/// 独立选项:前者性能好但受机型解码器支持限制,后者用 APK 内置的全量
+/// FFmpeg,任何 FFmpeg 认识的容器/编码都能出画面和声音。
+///
+/// 这两个取值在引擎侧统一映射为 `MovieBackend::External`(不回退内置
+/// pl_mpeg),由宿主工厂决定用哪条实现;`auto` 保持原来的组合策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MovieRoute {
+    /// 组合策略:FFmpeg 软解优先 → MediaCodec → 内置 pl_mpeg(缺省)。
+    #[default]
+    Auto,
+    /// 只用系统媒体栈(MediaExtractor + MediaCodec)。
+    SystemOnly,
+    /// 只用 APK 内置的 FFmpeg 软解(全部影片走软解)。
+    FfmpegOnly,
+}
+
 /// 运行配置(与 `yu-cli` 的旗标一一对应;JSON 键名见各字段文档)。
 ///
 /// 之所以做成「一个 JSON」而不是几十个 JNI 参数:壳(不同模拟器 app)只需
@@ -607,13 +630,17 @@ pub struct RunConfig {
     pub debug_mode: bool,
     /// 显式脚本密钥(8 位十六进制)。缺省 = 启动时自动解析。
     pub script_key: Option<[u8; 4]>,
-    /// 宿主默认字体 family(等价 CLI `--font`)。脚本未指定/引擎默认名
-    /// 映射到它;游戏内明确选择其它字体仍生效。
+    /// 宿主显式字体 family(等价 CLI `--font`)。Android 壳选了字体时,
+    /// 作为默认字体/游戏字体清单第一项;游戏内仍可切换其它字体。
     pub force_font: Option<String>,
     /// 宿主附加字体字节(用户导入的字体文件内容)。
     pub font_bytes: Vec<Vec<u8>>,
     /// 用户导入的字体文件路径(JSON 键 `font_file`;读不到显式报错)。
     pub font_file: Option<PathBuf>,
+    /// 强制字体(JSON 键 `font_lock`;默认 `true`)。
+    ///
+    /// 等价 CLI `--font-lock`:传入字体覆盖脚本/游戏存档里的字体选择。
+    pub font_lock: bool,
     /// 文本编码路线(JSON 键 `patch`:`auto|original|gbk|big5|cp949|cp1252|utf8|tunnel`)。
     ///
     /// 与 CLI `--patch` 同义;`auto` 才会读产物签名。
@@ -672,10 +699,26 @@ pub struct RunConfig {
     pub render: bool,
     /// 全屏影片解码后端(JSON `movie_backend`:`auto|builtin|external`)。
     ///
-    /// 缺省 `auto`:先试设备系统解码(MediaExtractor + MediaCodec),打不开
-    /// 当前文件时回退内置 pl_mpeg(官方 MPEG-1 语料走这条);`builtin` 只用
-    /// 内置;`external` 只用设备解码,不支持时显式报诊断、不静默回退。
+    /// 缺省 `auto`:先走 APK 内置的全量 FFmpeg 软解,打不开再试设备
+    /// MediaCodec,两者都失败由引擎回退内置 pl_mpeg;`builtin` 只用
+    /// 内置;`external` 只用外置实现,不支持时显式报诊断、不静默回退。
+    ///
+    /// 另接受两个扩展取值(壳的「视频解码」下拉新增):
+    /// - `media`:引擎按 `external` 处理,宿主只走系统媒体栈;
+    /// - `ffmpeg`:引擎按 `external` 处理,宿主只走 APK 内置 FFmpeg 软解。
     pub movie_backend: yu_engine::engine::MovieBackend,
+    /// 数据兼容模式(JSON `compat_mode`:`auto|strict|loose`)。
+    ///
+    /// 缺省 `auto`:先按严格校验启动,失败再按宽松重试;`strict` 保留
+    /// 旧行为(索引校验失配 = 启动失败);`loose` 容忍第三方补丁包的
+    /// 旧索引哈希(失配告警后继续读取)。
+    pub compat_mode: CompatMode,
+    /// `movie_backend=media|ffmpeg` 时外置后端的具体实现路由。
+    ///
+    /// 与 `movie_backend` 分开是为了不改跨平台引擎枚举:引擎只认识
+    /// auto/builtin/external,Android 宿主在解析 JSON 时把 media/ffmpeg
+    /// 折成 external + 路由。
+    pub movie_route: MovieRoute,
     /// 外置影片后端写临时文件的目录(JSON `cache_dir`)。
     ///
     /// 缺省 = `save_root/.movie-cache`;Android 壳传 `getCacheDir()`,避免让
@@ -710,6 +753,7 @@ impl Default for RunConfig {
             patch: yu_engine::patch::PatchKind::Auto,
             translate: None,
             font_file: None,
+            font_lock: true,
             os_sound: true,
             audio_output: true,
             screen_color: 32,
@@ -727,6 +771,8 @@ impl Default for RunConfig {
             audio_rate: None,
             render: true,
             movie_backend: yu_engine::engine::MovieBackend::Auto,
+            compat_mode: CompatMode::Auto,
+            movie_route: MovieRoute::Auto,
             cache_dir: None,
             tuning: yu_render_core::RenderTuning::default(),
             quiet: true,
@@ -739,9 +785,10 @@ impl RunConfig {
     ///
     /// 支持的键(全部可选):
     /// `data_root` `save_root` `entry` `debug_mode` `script_key` `font`
-    /// `font_file` `patch` `translate` `os_sound` `audio` `backend` `fps`
+    /// `font_file` `font_lock` `patch` `translate` `os_sound` `audio` `backend` `fps`
     /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
+    /// `compat_mode`(auto|strict|loose)
     /// `prefetch` `prefetch_mb` `prefetch_window` `asset_cache_mb`
     /// `asset_name_fallback` `bilinear_scale` `snapshot_defer`
     /// `text_base_cache` `text_gpu` `font_fallback` `pipeline_prewarm` `png_backend`
@@ -797,6 +844,9 @@ impl RunConfig {
                 config.font_file = Some(PathBuf::from(v));
             }
         }
+        if let Some(v) = object.get("font_lock").and_then(|v| v.as_bool()) {
+            config.font_lock = v;
+        }
         if let Some(v) = object.get("patch").and_then(|v| v.as_str()) {
             config.patch = yu_engine::patch::PatchKind::parse(v)?;
         }
@@ -832,9 +882,28 @@ impl RunConfig {
         if let Some(v) = object.get("render").and_then(|v| v.as_bool()) {
             config.render = v;
         }
+        if let Some(v) = object.get("compat_mode").and_then(|v| v.as_str()) {
+            config.compat_mode = CompatMode::parse(v)?;
+        }
         if let Some(v) = object.get("movie_backend").and_then(|v| v.as_str()) {
-            if !v.trim().is_empty() {
-                config.movie_backend = yu_engine::engine::MovieBackend::parse(v)?;
+            let raw = v.trim().to_ascii_lowercase();
+            if !raw.is_empty() {
+                match raw.as_str() {
+                    // 壳的「视频解码」拆项:系统媒体栈 / 外置 FFmpeg。
+                    // 引擎侧都按 external(不回退内置 pl_mpeg),宿主路由决定实现。
+                    "media" | "system" | "mediacodec" => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::External;
+                        config.movie_route = MovieRoute::SystemOnly;
+                    }
+                    "ffmpeg" | "libav" | "software" => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::External;
+                        config.movie_route = MovieRoute::FfmpegOnly;
+                    }
+                    _ => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::parse(&raw)?;
+                        config.movie_route = MovieRoute::Auto;
+                    }
+                }
             }
         }
         if let Some(v) = object.get("cache_dir").and_then(|v| v.as_str()) {
@@ -964,10 +1033,8 @@ fn apply_tuning_json(
 
 /// [`init_session`] + 宿主字体(用户导入的字体字节 / 用户选的字体族)。
 ///
-/// `font_family` 非空时走 [`EngineOptions::font`] 的默认字体语义:脚本未
-/// 指定、或点名引擎默认日文字体(ＭＳ ゴシック,Android 上没有)时解析到
-/// 它;游戏内明确选择的其它 family 仍按原名解析。需要旧“锁死所有 FONT”
-/// 行为时用 CLI `--font-lock`。
+/// `font_family` 非空时走 [`EngineOptions::font`] 的默认字体语义:字体加入
+/// 游戏字体清单第一项,游戏启动选中它;游戏内切换其它字体仍然生效。
 pub fn init_session_with_fonts(
     data_root: PathBuf,
     save_root: PathBuf,
@@ -1145,6 +1212,9 @@ fn write_wav_f32(
 ///
 /// 只有**一个** logger、两条出口,不存在 `log` 宏被抢占的问题
 /// (见 [`crate::logging`] 的模块文档)。
+///
+/// 每次启动都调:门槛跟随本次配置(`quiet` 只决定 logcat 门槛)。
+/// logger 本身只在进程内装一次。
 #[cfg(target_os = "android")]
 fn init_logcat(quiet: bool) {
     crate::logging::init(if quiet {
@@ -1205,11 +1275,15 @@ fn panic_backtrace_summary() -> String {
 ///
 /// 与 CLI `--log-file` 同一条通道(`yu_log::facade` + `JsonlFile`),所以
 /// Android 抓到的 JSONL 与桌面完全同格式,可直接用同一套工具分析。
-fn init_file_logging(path: &std::path::Path, _level: LogLevel) -> Result<(), String> {
+///
+/// 门槛取 `log_level` 而非 `quiet`:日志文件是排查工具,只要用户要了它,
+/// 就应该拿到配置档位的全部行(`quiet` 只压 logcat 与状态浮层的开销)。
+fn init_file_logging(path: &std::path::Path, level: LogLevel) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    crate::logging::set_file(path).map_err(|e| format!("创建日志文件 {} 失败: {e}", path.display()))?;
+    crate::logging::set_file(path, crate::logging::to_log_level(level))
+        .map_err(|e| format!("创建日志文件 {} 失败: {e}", path.display()))?;
     #[cfg(not(target_os = "android"))]
-    let _ = path;
+    let _ = (path, level);
     Ok(())
 }
 
@@ -1302,6 +1376,7 @@ pub fn start_engine(
         force_font,
         mut font_bytes,
         font_file,
+        font_lock,
         patch,
         translate,
         backend,
@@ -1321,14 +1396,23 @@ pub fn start_engine(
         audio_rate,
         render,
         movie_backend,
+        compat_mode,
+        movie_route,
         cache_dir,
         tuning,
         quiet,
     } = config;
     let vm_profile = tuning.vm_profile;
 
+    // 日志器**必须先装**,再挂文件:旧顺序(`init_file_logging` 在前、
+    // `init_logcat` 在后)让首次启动就开调试日志时 `set_file` 找不到
+    // logger,句柄被静默丢弃 —— 文件从此永远不写(issue #5 现场)。
+    // `set_file` 现在也支持「先登记、init 后补装」,两处都改才彻底。
+    init_logcat(quiet);
+    install_panic_hook();
     // 日志:非空 `log_file` 即开启。相对路径落游戏目录,便于 adb pull。
-    // 门面是进程级单例,重复初始化保持首次(so 在进程内只应 init 一次)。
+    // 文件门槛取 `log_level`(缺省 `Info`),**不受 `quiet` 影响** ——
+    // `quiet` 只压 logcat。否则用户开了调试日志却只拿到 warn,等于没开。
     let log_note = match &log_file {
         Some(path) => {
             let resolved = if path.is_absolute() {
@@ -1338,7 +1422,17 @@ pub fn start_engine(
             };
             match init_file_logging(&resolved, log_level) {
                 Ok(()) => format!(" log={}", resolved.display()),
-                Err(error) => return Err(error),
+                // 日志文件打不开**不能**让游戏起不来:那是「想看日志」
+                // 变成「连游戏都进不去」。降级继续跑,并在 logcat 里
+                // 大声留痕(摘要里也带 FAILED,用户截图就能看见)。
+                Err(error) => {
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[boot] 日志文件 {} 打开失败: {error};本次不写文件日志,游戏继续",
+                        resolved.display()
+                    );
+                    format!(" log=FAILED({})", resolved.display())
+                }
             }
         }
         None => String::new(),
@@ -1346,8 +1440,8 @@ pub fn start_engine(
     // 用户导入的字体文件:读不到就显式失败(不静默忽略 —— 否则用户会
     // 以为换上了其实没换)。
     let mut host_font_index = None;
-    if let Some(path) = font_file {
-        let bytes = std::fs::read(&path)
+    if let Some(path) = font_file.as_ref() {
+        let bytes = std::fs::read(path)
             .map_err(|e| format!("字体读取失败 {}: {e}", path.display()))?;
         host_font_index = Some(font_bytes.len());
         font_bytes.push(bytes);
@@ -1358,11 +1452,23 @@ pub fn start_engine(
     let host_fonts = load_host_fonts(&data_root);
     let host_font_count = host_fonts.len();
     font_bytes.extend(host_fonts);
-    // 统一字体选择:显式 family 优先;只给了字体文件则强制该文件的 face;
-    // 两者都没有时,把首个已注入字体的第一 family 设为默认 —— 否则脚本
-    // 未点名时 Default 解析失败(`Default(script gave no font) ->
-    // unresolvable`),导入的字体不会成为正文默认字体。
+    // 统一字体选择:显式 family 优先;只给了字体文件则用该文件的 face
+    // 作为默认(进清单第一项);两者都没有时,把首个已注入字体的第一
+    // family 设为默认 —— 否则脚本未点名时 Default 解析失败
+    // (`Default(script gave no font) -> unresolvable`),导入的字体不会
+    // 成为正文默认字体,游戏内切换也看不到它。
     let mut force_font = force_font.filter(|name| !name.trim().is_empty());
+    // 旧版导入字体时把文件名当 family 存进了配置(如 "simsun.ttc"),
+    // 内核会优先按 Family("simsun.ttc") 解析,失败后宿主默认字体不存在,
+    // 正文空白。`font_file` 已给出时,文件名不是 family,清掉让它走
+    // `HostFont` 从字体字节读真实 family。
+    if let (Some(path), Some(name)) = (font_file.as_ref(), force_font.as_deref()) {
+        if path.file_name().is_some_and(|file| file.to_string_lossy() == name) {
+            force_font = None;
+        }
+    }
+    // 「强制字体」(默认开):传入字体覆盖存档/脚本里的字体选择,等价
+    // 桌面 `--font-lock`。只有显式给了字体才有意义。
     if force_font.is_none() && host_font_index.is_none() && !font_bytes.is_empty() {
         force_font = font_bytes
             .iter()
@@ -1381,14 +1487,22 @@ pub fn start_engine(
         yu_engine::engine::FontChoice::Script => " font=script".to_string(),
     };
     let font_bytes_count = font_bytes.len();
-    init_logcat(quiet);
-    install_panic_hook();
     // 自证:日志链路一旦装好就立刻打一条。新日志器**单一路径双写**
     // (logcat + 文件),所以这一条必然两边都出现,不再需要「两条出口
     // 分别验证」的绕路。
+    //
+    // **打印的是实际生效门槛,不是配置值**(`logging::logcat_level()` /
+    // `file_level()`)。issue #5 的日志里写着 `level=Verbose` 而实际一条
+    // info 都没有 —— 配置值与生效值分离时,自证行必须报后者,否则它自己
+    // 就是误导的一部分。
+    let effective_logcat = logging::logcat_level();
+    let effective_file = logging::file_level();
+    let effective_dep = logging::file_dependency_level();
     log::warn!(
         target: "yu-kernel",
-        "[boot] logging ready (quiet={quiet}, level={log_level:?}, png_backend={}, tuning={{prefetch={} snapshot_defer={} font_fallback={} vm_profile={} asset_timing={} tick_split={} cg_timing={}}})",
+        "[boot] logging ready (quiet={quiet}, requested={log_level:?}, logcat={effective_logcat:?}, file={}, dep={}, png_backend={}, tuning={{prefetch={} snapshot_defer={} font_fallback={} vm_profile={} asset_timing={} tick_split={} cg_timing={}}})",
+        effective_file.map_or_else(|| "none".to_string(), |level| format!("{level:?}")),
+        effective_dep.map_or_else(|| "none".to_string(), |level| format!("{level:?}")),
         tuning.png_backend.as_str(),
         tuning.prefetch,
         tuning.snapshot_defer,
@@ -1448,24 +1562,35 @@ pub fn start_engine(
         path_overrides,
         font_bytes,
         font,
+        font_lock,
         patch: yu_engine::patch::PatchSelection::new(patch),
         translate,
         // `@_TIME` 注入系统本地时间(存档菜单的现实日期)。以前这里缺省
         // `None` ⇒ Android 上恒 1970,与桌面出现脚本可见的行为分歧。
         local_time: yu_engine::host_clock::local_now(),
         movie_backend,
+        compat: compat_mode,
         ..EngineOptions::default()
     };
-    // Android 注入外置后端工厂:每次 boot/restart 创建一个新的 MediaCodec
-    // 会话(Auto 模式下由引擎先试它,失败回退内置 pl_mpeg)。
+    // Android 注入外置后端工厂:每次 boot/restart 创建一个新的
+    // MediaCodec + FFmpeg 组合会话(Auto 模式下由引擎先试它,失败回退
+    // 内置 pl_mpeg)。ASF/VC-1/WMA 这类系统栈不认的影片由 FFmpeg 软解。
+    // `movie_route` 来自壳的「视频解码」选项:media=只走系统栈,
+    // ffmpeg=只走内置全量 FFmpeg。
     #[cfg(target_os = "android")]
     {
         options.movie_external_factory = Some(yu_engine::engine::MovieHostFactory::new(move || {
-            Box::new(yu_movie_android::AndroidMovieHost::new(movie_temp_dir.clone()))
+            Box::new(crate::movie::AndroidMovieHosts::with_route(
+                movie_temp_dir.clone(),
+                movie_route,
+            ))
         }));
     }
     #[cfg(not(target_os = "android"))]
-    let _ = movie_temp_dir;
+    {
+        let _ = movie_temp_dir;
+        let _ = movie_route;
+    }
     log::warn!(
         target: "yu-kernel",
         "[boot] render features: prefetch={} snapshot_defer={} bilinear_scale={} text_gpu={} png_backend={}",
@@ -3106,9 +3231,25 @@ mod tests {
         // 缺省 auto:有外置后端就优先,没有就内置;老壳不传键不变。
         let default = RunConfig::from_json(r#"{"data_root":"/g"}"#).unwrap();
         assert_eq!(default.movie_backend, yu_engine::engine::MovieBackend::Auto);
+        assert_eq!(default.movie_route, MovieRoute::Auto);
         assert_eq!(default.cache_dir, None);
 
-        // 取值解析只有 MovieBackend::parse 一份,未知值显式报错。
+        // 壳的「视频解码」拆项:media / ffmpeg 都折成引擎 External,
+        // 由宿主路由决定实现;不静默回退内置 pl_mpeg。
+        let media = RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"media"}"#).unwrap();
+        assert_eq!(
+            media.movie_backend,
+            yu_engine::engine::MovieBackend::External
+        );
+        assert_eq!(media.movie_route, MovieRoute::SystemOnly);
+        let ffmpeg = RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"ffmpeg"}"#).unwrap();
+        assert_eq!(
+            ffmpeg.movie_backend,
+            yu_engine::engine::MovieBackend::External
+        );
+        assert_eq!(ffmpeg.movie_route, MovieRoute::FfmpegOnly);
+
+        // 未知值仍然显式报错(不再猜测)。
         assert!(RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"hardware"}"#).is_err());
     }
 
