@@ -73,6 +73,7 @@ public final class MainActivity extends Activity
     static final String EXTRA_MOVIE_BACKEND = "movie_backend";
     /** 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。 */
     static final String EXTRA_COMPAT_MODE = "compat_mode";
+    static final String EXTRA_MATH3D_SCALE = "math3d_scale";
     /**
      * 启动时的输入方式(true = 虚拟光标,false = 直接触摸)。
      *
@@ -740,6 +741,11 @@ public final class MainActivity extends Activity
             if (compatMode != null && !compatMode.trim().isEmpty()) {
                 config.put("compat_mode", compatMode.trim());
             }
+            // 3D 缩放系数(MATH3D 位置缩放;0.474 HD 复刻 = 1.28)。
+            String math3dScale = getIntent().getStringExtra(EXTRA_MATH3D_SCALE);
+            if (math3dScale != null && !math3dScale.trim().isEmpty()) {
+                config.put("math3d_scale", math3dScale.trim());
+            }
             // 外置后端要把整段影片落临时文件(extractor 只接 fd/URI);放 app
             // cache,不污染用户可见的游戏/存档目录。
             config.put("cache_dir", getCacheDir().getAbsolutePath());
@@ -838,6 +844,11 @@ public final class MainActivity extends Activity
             setResultAndReturn();
             return;
         }
+        Log.i(TAG, "font-config: font_file='" + config.optString("font_file", "")
+                + "' font='" + config.optString("font", "")
+                + "' lock=" + config.optBoolean("font_lock", true)
+                + " fallback=" + config.optBoolean("font_fallback", false)
+                + " game=" + gameDir.getAbsolutePath());
         String init = NativeHost.nativeInitJson(config.toString());
         Log.i(TAG, "init: " + init);
         // GPU 后端下尝试零拷贝上屏:把 TextureView 的 Surface 交给内核。

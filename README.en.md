@@ -124,18 +124,6 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | Missing-glyph fallback | Translation mode enables system-font missing-glyph fallback automatically; `--font` sets the default font and `--font-lock` forces a lock |
 
 
-## Demo
-
-| 0.454 · Dialogue | 0.466 · Dialogue | 0.474 · Title screen |
-| :---: | :---: | :---: |
-| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 dialogue" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 dialogue" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 title screen" height="150"></a> |
-| **0.481 · Title screen** | **0.481 · Dialogue** | **0.494 · Dialogue** |
-| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 title screen" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 dialogue" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 dialogue" height="150"></a> |
-| **0.500 · Title screen** | **0.500 · Dialogue** | **0.555 · Dialogue** |
-| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 title screen" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 dialogue" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 dialogue" height="150"></a> |
-| **0.555 · Official Chinese** | **0.555 · Video playback** | |
-| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 official Chinese" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 video playback" height="150"></a> | |
-
 ## Download
 
 Prebuilt artifacts are on [Releases](https://github.com/NotFaceGUI/yuris-kernel/releases):
@@ -227,13 +215,6 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 > the language number in `config.sd`, with CP932 / GBK / Big5 codecs respectively;
 > `--patch gbk` is only for translation patches / legacy projects.
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK patch"><br><sub><b>GBK patch</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS tunnel"><br><sub><b>SJIS tunnel</b></sub></td>
-</tr>
-</table>
-
 ## Android
 
 .so + lightweight Java shell
@@ -242,8 +223,6 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 - After installation, pick a game directory to run; saves go to `<game-dir>/save/`, and `.sd` files are byte-identical with desktop.
 - Input: touch = left mouse button, two-finger vertical swipe = wheel, bottom-right corner toggles the virtual cursor.
 - Exit: after the script `END`, return to the configuration screen.
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android host running on a real device" width="720"></p>
 
 ## Architecture
 

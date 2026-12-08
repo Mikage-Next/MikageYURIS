@@ -290,7 +290,7 @@ pub fn load(
         display: DisplayConfig {
             default: codec,
             tunnel,
-            substitution: None,
+            transform: None,
         },
         report,
     })

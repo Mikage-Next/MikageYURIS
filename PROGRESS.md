@@ -19633,3 +19633,284 @@ cargo build -p yu-movie-libav --example probe_libav \
 adb push target/x86_64-linux-android/release/examples/probe /data/local/tmp/
 adb shell /data/local/tmp/probe /data/local/tmp/movies/op.wmv 8
 ```
+
+## 成果 GO-BLOCK-DEPTH (2026-12-03) · GO 跳转按引擎语义重置 IF/LOOP 块深度,修复早退累积误报 rt.nesting
+
+### 现象
+
+`<game-b>`(v494)推进到中段后 Fatal:
+
+```text
+code: rt.nesting
+detail: IF 嵌套超过上限:当前 64,引擎上限 64
+location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
+```
+
+`pc1706` 静态块深度只有 5;59 帧来自历史早退。
+
+### 根因
+
+官方 `GO` 会重设块深度(`task+0x3e`/`task+0x244`),本实现只改 pc/
+`base_a`,没有截断 `if_stack`/`loops`。编译器把 `GO #End` 当“跳出 IF
+块”的早退(目标标签在 IFEND 之后),被跳过的 IFEND 不执行,旧实现于是
+每条早退漏一帧:
+
+- `es_button.yst` 4 条 GO(`pc427/430/1095/1479`)下一条都是 IFEND;
+- `yst00130.ybn` 33 条 GO,按静态深度累计可漏 48 帧;
+- 累积到 64 后,`es_button.yst` pc1706 的正常 IF 报 `rt.nesting`。
+
+### 取证
+
+- v494 `<game-b>` exe `0x4456e0..0x44571e`:
+  `base_a = 标签+0x0e + 当前 GOSUB 帧[0]`、
+  `base_b = 标签+0x0f + 帧[1]`,两者 `>= 0x40` 报错;
+- 0.495 SDK `0x4458a0..0x4458e7` 逐指令同构(整体 +0x1c0);
+- 0.495 GOSUB `0x4459c4` 只把调用点深度写进帧(`0x445c10`/`0x445c23`),
+  跳转不改当前深度;
+- 官方 IF `0x4462d0` 压帧后 `task+0x3e++`、新深度 `>=0x40` 报错
+  (`0x446323`),IFEND `0x446518` 再 `dec` —— 64 是官方上限,不是本实现加严;
+- 0.292 上限是 0x10(手册「最大16回」),0.450 起为 0x40(手册「最大64回」);
+- ysl 标签 `base_a/base_b` 实测全 0(ERIS 1941 条、`<game-b>` 2132 条),
+  所以 `GO #End` 等价于恢复到 GOSUB 进入点深度。
+
+### 修法
+
+- `op_go`:目标深度 = 标签基址 + 当前 GOSUB 帧深度;`>= NEST_LIMIT`
+  报 `rt.nesting`;否则截断 `if_stack`/`loops` 后跳转(跨脚本同);
+- `op_if`/`op_ifend`/`if_break_to`:维护 `base_a == if_stack.len()`
+  (引擎 `task+0x3e`;IFBREAK 修正旧实现少 1);
+- `GOSUB`(共享与 `other`):跳转保留当前 `base_a`,不再用
+  `label.base_a` 覆盖;
+- `LabelTarget` 补 `base_b`。
+
+### 验证
+
+- `cargo test -p yu-rt`(带 `YURIS_SAMPLE_ERIS_YSBIN` /
+  `YURIS_SAMPLE_ERIS_ROOT`):全绿(含 ERIS 启动链 E2E);
+- 新增回归:
+  `go_early_exits_do_not_accumulate_if_frames`(80 条早退)、
+  `go_inside_gosub_keeps_caller_block_depth`(被调 GO 保留调用方 IF/LOOP 深度);
+- release 版 `<game-b>` headless 启动 240/1200 帧到标题正常。
+
+### 残余
+
+- 上限硬编码 64:0.292 官方是 16,后续按引擎版本取;
+- IF/GOSUB 边界比官方宽松一层(官方新深度 64 即报);
+- GO 跳到更深静态块时无法补齐块帧(样本标签基址全 0,不触发);
+- 旧版写出的 SCRIPTPOS 可能携带泄漏 IF 帧,受污染存档需官方存档或
+  修复后新存档复验。
+
+## 成果 MATH3D-HD-SCALE (2026-12-03) · MATH3D 位置项按官方 0.474 HD 构建乘 1.28,修复片头幕/logo 的 911×683 偏移
+
+### 证据
+
+- 官方 0.474 HD 构建 exe(sha256 `e77a1148…`)`FUN_00441a2c`(0x441a2c)
+  反编译:`local_e0 *= 1.28`(F13)、`local_d8 *= 1.28`(F14)、相机
+  `local_d0*1.28`/`local_c8*1.28`、父层 `fVar13*1.28`/`fVar14*1.28`;
+  常量 `0x00572570`(double 1.28)全 exe 仅 6 处引用,全在该函数内。
+- 脚本侧 `es_sprite`(s26)MAC.FOUT:`X.SET PFLT2=((@1033/2)/1.28f)`、
+  `Y.SET PFLT2=((@1034/2)/1.28f)` → 400/300;`1.28 = 1024/800`。
+- 官方运行时只读内存探针(`target/tmp/issue7/scan_layer.py`):层树
+  `SPL101`/`SPL1101` → 层对象 `pos=(0,0) size=(1025,769)`。
+- 官方屏幕采集 150 帧:淡黑帧中心/右/下亮度一致(整屏覆盖)。
+- 核心 MATH3D 临时 trace:黑幕 `i1=1 tip=1 f13=400 f14=300 f18=512
+  f19=384`;未缩放 → (-112,-84) → SIZECHECK 911×683;缩放后 → (0,0)
+  → 1025×769。
+
+### 改动
+
+- `yu_rt::BootConfig`/`Vm` 新增 `math3d_position_scale`(默认 1.0);
+- `math3d_project` 对 F3/F4/F13/F14/F22/F23 乘该系数(官方 0.474 HD
+  构建 = 1.28;0.495 SDK 无缩放 = 1.0);
+- `EngineOptions` + CLI `--math3d-scale N`(headless/desktop 共用);
+- 回归:`hd_build_scales_positions_by_1_28`。
+
+### 验证
+
+- `cargo test -p yu-rt --lib math3d`:4 passed;
+- `yu-cli run <EW> --mode desktop --debug-ui --math3d-scale 1.28 --step-to 220`
+  的 `frames.jsonl`:`SPLBUF101→SPL101 size sx=1025 sy=769 x=0 y=0
+  x2=1024 y2=768`(修复前 `sx=911 sy=683 x=113 y=85`);
+- 不传 `--math3d-scale` 时默认 1.0,其它游戏行为不变。
+
+### 使用
+
+- 默认自动识别:扫描工程根官方 exe 的构建指纹(唯一 double 1.28 + 恰好
+  6 处引用)给 1.28,否则 1.0;也可用 `--math3d-scale 1.28`(或 Android
+  JSON `math3d_scale`)显式覆盖。样本库 144 个 exe 普查:3 个命中(本 HD
+  引擎),其余零误报。
+- 取证档案:`docs/divergences/DIV-GFX-103-math3d-hd-position-scale.md`。
+
+## 成果 YPF-EMPTY-PACK (2026-12-06) · 零条目 YPF 按合法空挂载,修复 `<v486-exstiaf>` 被 pac/config.ypf 拒绝启动
+
+### 证据
+
+- 官方商业样本 `<v486-exstiaf>`(2025-05-06)`pac/config.ypf` 仅
+  32 字节:魔数 `YPF\0`、version=486、entryCount=0、`+0x0C=0x20`、
+  保留区全 0;官方 exe 随该包正常启动(游戏带官方存档与补丁目录)。
+  手册无页。
+- 内核旧行为:`open_with_policy` 对 `entryCount=0` 直接
+  `Unimplemented[vfs.ypf.unsupported]`,严格/宽松两路启动都失败。
+
+### 改动
+
+- `yu-vfs` `YpfDialect` 新增 `Empty`(零条目包;`is_verified` 恒 false,
+  `as_str`=`"empty"`);
+- `YpfSource::open_with_policy` 对 `entryCount=0` 按合法空挂载返回:
+  零条目/零查找表/closed=true,`+0x0C` 原样保留(无索引可判定绝对
+  dataStart 还是相对长度),profile 仅作占位、不参与裁决;
+- 回归:`open_zero_entry_pack_as_empty_mount`。
+
+### 验证
+
+- `cargo test -p yu-vfs --lib open_zero_entry_pack_as_empty_mount`:1 passed;
+- `cargo test -p yu-vfs`:全部通过(含 real_sample 11 passed);
+- `yu-cli.exe run "<v486-exstiaf>" --mode desktop --patch gbk`:
+  窗口标题 `<v486-exstiaf> · YU-RIS 0.486 · yuris-kernel 0.5.9`,
+  wgpu 1024x768,NVIDIA RTX 5070,运行正常。
+
+## 成果 YPF-NO-ADLER (2026-12-06) · 兼容「zlib 头 + 裸 deflate,无 Adler 尾」的 v500 包
+
+### 证据
+
+- `<v555-yurilove>` 的 `pac/ysbin.ypf`(v500):`ysbin/ysc.ybn`
+  csize=4113、usize=11102;从 +2 裸 deflate 正好消费 4111 字节并输出
+  11102 字节,末尾没有 4 字节 Adler 尾;索引 payloadHash = murmur2(存储
+  字节) 已通过。
+- 游戏目录带 `YSZLB.DLL`(zlib 1.2.3);标准 `ZlibDecoder` 因缺 Adler 尾
+  报 `incomplete deflate stream`。`ysc.ybn` 是启动必需的命令表,于是
+  boot 在挂表阶段中止。
+- 同一份数据官方 exe 可正常启动(引擎按裸 deflate / 不要求 Adler)。
+
+### 改动
+
+- `decompress_payload`:标准 zlib 失败后,若载荷是合法 zlib 头
+  (CM=8、CINFO<=7、FCHECK 闭合、无 FDICT),按「跳过 2 字节 + 裸
+  deflate」重试;要求输出长度等于 usize,且裸 deflate 吃完全部输入,
+  否则拒绝,避免放宽标准 zlib 的 Adler 校验。
+- WZ 反变换分支同样补一次无尾尝试。
+- 回归:`decompress_payload_accepts_zlib_header_without_adler`、
+  `decompress_payload_rejects_standard_zlib_with_bad_adler`。
+
+### 验证
+
+- `cargo test -p yu-vfs`:全部通过(含 real_sample 11 passed);
+- headless 实测 `<v555-yurilove>`:
+  `yu-cli run <project> --until-visible` 进入首帧,identity yuris=0.555,
+  packs=8,boot_ms=868ms,渲染 1 帧;
+- 现有 0.1.6 APK 尚未包含此修复,需要下一次外置模块构建。
+
+## 成果 UIF-ADAPTER (2026-12-07) · UniversalInjectorFramework 数据层适配(识别 + 字符映射/字体/标题)
+
+### 识别特征
+
+- 工程根向上查找 `uif_config.json`(优先)/ `uif_config.dat`,与 UIF 的
+  proxy DLL 查找顺序一致;`.dat` 按 UIF 规则先逐字节 XOR 0xFF,再解
+  BSON 子集(document/array/string/int32/int64/double/bool/null)。
+- 顶层必须含 UIF feature 键(`injector` / `character_substitution` /
+  `text_processor` / `font_manager` / `window_manager` /
+  `memory_patcher` / `custom_feature` …);`injector.enable=false` 跳过。
+
+### 支持
+
+- `character_substitution` 与 `text_processor.rules[replace_chars]` →
+  渲染字符映射;`replace_full_string` / `replace_substring` /
+  `overwrite` → 渲染/宿主 UI 整串规则(按配置顺序)。
+- 默认 API 集合、`custom api_sets`、`*`、`enabled_apis` 与 rule `apis`
+  按源码 `parse_mask` 语义裁决;`@MSG` 只含 `NCCREATE` / `SETTEXT`。
+- `tunnel_decoder` / `text_processor.use_tunnel_decoder` → SJIS 隧道
+  (后者要求 conversion_codepage=932,与源码一致)。
+- `font_manager.resource_files` + `spoof_creation.override_face` →
+  补丁字体;force 只在 `spoof_creation.enable` 时生效,否则只加入字体清单。
+- `window_manager.overwrite_title` → 窗口标题;UI 规则也应用到宿主
+  对话框 caption/text。
+
+### 识别但未模拟(显式告警)
+
+- `file_monitor` 文件重定向、`memory_patcher` 内存补丁、
+  `custom_feature` 自定义 DLL、`locale_emulator`;
+- `replace_regex`(无正则引擎);`spoof_enumeration` / `override_charset`
+  只记录不影响渲染;多个 `resource_files` 当前只接管一个。
+
+### 验证
+
+- `<v466-riho>`:`render_rules=1 ui_rules=2 font=<uif resource font>
+  codepage=932`;窗口标题与关闭确认框均按 UI 规则替换;
+- `cargo test -p yu-format --lib text::`、`-p yu-render-core --lib
+  display_transform`、`-p yu-engine --lib uif::` 全通过;
+- `cargo build --workspace --all-targets` 通过。
+
+## 成果 PATCH-FONT-FALLBACK (2026-12-07) · 非 CP932 补丁自动开启逐字形缺字回退
+
+### 证据
+
+- `<v466-riho>` 的 YURIS_TOOLS 版(`MyDll.dll` 的 `ChangeFont` + GBK
+  `ysbin`):正文按 GBK 解码后 2,442 个不同字符,宋体全部覆盖(缺 0);
+  按 CP932 误解码则出现 63 个半角片假名 + 534 个宋体没有的字符,表现为
+  “缺字/空框”。
+- 内核不执行 `MyDll.dll` 的 `CreateFontIndirectA` 换字体,原版日文字体
+  缺简体字形;旧逻辑只在 `--translate` 时自动开缺字回退。
+
+### 改动
+
+- `BootBundle` 增加 `font_fallback`;`Engine::new` 在渲染器创建前对
+  **非 CP932 补丁路线**(GBK/Big5/CP949/CP1252/UTF-8)自动设置
+  `tuning.font_fallback = true`。CP932/UIF 路线保持官方缺字行为。
+
+### 验证
+
+- `<v466-riho>` YURIS_TOOLS 版 headless/桌面启动,日志:
+  `[patch] 非 CP932 补丁路线:开启逐字形缺字回退`;
+- 同一份文本按 GBK 解码后宋体覆盖率为 100%;CP932 误解码时可复现缺字。
+
+## 成果 ANDROID-FONT-IMPORT (2026-12-07) · 导入字体复制进 app 私有目录,摆脱裸路径与 ROM 差异
+
+### 证据
+
+- 壳把选择器 URI 还原成裸路径后只存 SharedPreferences(`StoragePaths.resolveFile`),
+  内核 `std::fs::read(font_file)` 直接读该路径。Android 11+ 裸路径取决于
+  「所有文件访问」,且 OEM 文件管理器(vivo 等)的 `_data`/docId 常解析不到
+  应用可读的真实路径 → 同一份字体在本地正常、在 vivo 上加载失败或不可用。
+- SAF 的临时授权只覆盖 `content://` 读取,不覆盖裸路径;`resolveFile` 也不校验
+  文件真实存在/可读。
+
+### 改动
+
+- `StoragePaths.importFont()`:导入时用 `ContentResolver.openInputStream` 把
+  字体字节复制到 `filesDir/fonts/<原文件名>`(流式 + 64 MB 上限 + sfnt/TTC
+  魔数校验 + 临时文件原子改名;同名同内容直接复用,同名不同内容才加
+  `-<sha256前8>` 后缀,显示名与导入前一致)。
+- 详情页与全局设置页的 `onFontPicked` 改为调用 `importFont`,内核只读
+  app 私有副本;字体选择器不再先索要「所有文件访问」(SAF 自身即可读选中文件)。
+- 旧配置里的裸路径保持不变,需重新导入一次字体。
+
+### 排查日志(2026-12-07 增补)
+
+- Kotlin(tag `yu-android`):
+  - `font-import: start uri=… mime=… display=… sizeHint=… dir=… existing=N`
+  - `font-import: copied bytes=… head=… ext=… sha=… elapsedMs=…`
+  - `font-import: name collision…` / `rename failed…` / `success path=… size=… reused=… readable=…`
+  - `font-import: rejected, …` / `font-import: exception …`(拒绝原因/异常栈)
+  - `setup:/global: onFontPicked uri=… result path=… error=…`
+  - `setup: launchGame …`、`library: intent …`、`font-config: font_file='…' font='…' lock=… fallback=…`
+- Rust(tag `yu-kernel`,target `yu-font`):
+  - `[font] import file <path>: <bytes> bytes families=[…]`
+  - `[font] import file <path> read failed: <err>`
+  - `[font] host fonts in <root>/fonts: N file(s)`
+  - `[font] selection: font=… host_file=… lock=… fallback=…`
+  - 渲染侧既有 `[font] locked by host: … -> family "…"` / `[font] FONT… -> exact …`
+- 采集:`adb logcat -c && adb logcat -v time -s yu-android yu-kernel > font-test.log`
+
+### 验证
+
+```text
+cd android && gradle :app:compileDebugKotlin --offline --no-daemon
+  → BUILD SUCCESSFUL
+gradle :app:assembleDebug --offline --no-daemon
+  → BUILD SUCCESSFUL (app-debug.apk 70,452,315 bytes)
+tools/android/build.sh arm64-v8a(含上述日志)
+  → BUILD SUCCESSFUL (app-debug.apk 96,450,618 bytes)
+```
+
+- 真机(vivo)重装后重新导入字体,`/data/user/0/org.yuris.kernel/files/fonts/`
+  下出现副本;内核日志 `font_file=` 指向该副本,不再依赖存储授权/ROM provider。

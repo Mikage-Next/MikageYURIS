@@ -195,6 +195,19 @@ pub struct BootConfig {
     /// `MATH[RND]` 的 MT19937 种子(引擎用 `GetTickCount`,非确定)。
     /// 缺省 5489 = MT19937 参考种子,保证同输入同输出(DIV-RT-014)。
     pub rng_seed: u32,
+    /// `MATH3D` 位置缩放(官方 0.474 HD 构建在投影前把
+    /// `F3/F4/F13/F14/F22/F23` 乘 1.28;常量 `0x00572570`,
+    /// 6 处引用全在 `FUN_00441a2c` 内)。
+    ///
+    /// 1.28 = 1024/800:游戏脚本(`es_Sprite` 的 `MAC.FOUT`)按 800×600
+    /// 逻辑屏摆位(`(WINDOWINFO/2)/1.28`),官方引擎在 MATH3D 里乘回去。
+    /// 0.495 SDK 的 `FUN_00448900` 没有这个缩放(800×600 语料 ⇒ 1.0),
+    /// 所以它是**引擎构建级常量**,不是通用规则;默认 1.0。宿主可显式
+    /// 覆盖(`math3d_scale`);未给时引擎扫描官方 exe 的构建指纹(唯一
+    /// double 1.28 + 恰好 6 处引用,见 `yu_engine::math3d_scale`)自动
+    /// 识别(证据:`docs/divergences/DIV-GFX-103` 与官方运行时 `SPL101`
+    /// 层实测 `size=(1025,769) pos=(0,0)`)。
+    pub math3d_position_scale: f64,
     /// 事件流记录开关(默认开;golden/测试/对拍依赖完整事件流)。嵌入宿主
     /// 跑真实游戏时可关:`Command` 事件的窗口预求值是分派热路径的最大开销
     /// (每个窗口求值两遍)。关闭时 `Diag` 事件与挂号计数照常产出。
@@ -243,6 +256,7 @@ impl Default for BootConfig {
             save_path_type: 0,
             disk_free_bytes: None,
             rng_seed: 5489,
+            math3d_position_scale: 1.0,
             // 事件流记录开关(默认开;结构体字段文档有完整说明)。
             record_events: true,
             codecs: CodecConfig::default(),
@@ -499,6 +513,7 @@ pub struct LabelTarget {
     pub script_id: u32,
     pub pc: u32,
     pub base_a: u8,
+    pub base_b: u8,
 }
 
 /// 实时宿主的命令时刻墙钟锚点。
@@ -608,6 +623,8 @@ pub struct Vm {
     media_readonly: bool,
     os_sound: bool,
     dx_mode: u32,
+    /// `MATH3D` 位置缩放(引擎构建级常量;见 [`BootConfig::math3d_position_scale`])。
+    math3d_position_scale: f64,
     window_init_pos: i64,
     /// `@_SAVE_PATH_TYPE`(宿主从 `yssfs.dat` 读入;见 `BootConfig`)。
     save_path_type: i64,
@@ -951,6 +968,7 @@ impl Vm {
             media_readonly: cfg.media_readonly,
             os_sound: cfg.os_sound,
             dx_mode: cfg.dx_mode,
+            math3d_position_scale: cfg.math3d_position_scale,
             window_init_pos: cfg.window_init_pos,
             save_path_type: cfg.save_path_type,
             disk_free_bytes: cfg.disk_free_bytes,
@@ -3251,7 +3269,7 @@ impl Vm {
 
     /// 标签按名解析为**无堆分配的跳转目标**(`LabelTarget` 是 `Copy`)。
     ///
-    /// `GOSUB`/`GO`/`LABELINFO EXIST` 只需脚本号/pc/base_a;旧路径
+    /// `GOSUB`/`GO`/`LABELINFO EXIST` 只需脚本号/pc/base_a/base_b;旧路径
     /// `find_label` 会把 `Label` 的两个堆字符串各克隆一次。
     pub(crate) fn find_label_target(&self, name: &[u8]) -> Option<LabelTarget> {
         let label = self.tables.boot.labels.get_bytes(name)?;
@@ -3259,6 +3277,7 @@ impl Vm {
             script_id: u32::from(label.script_id),
             pc: label.pc,
             base_a: label.base_a,
+            base_b: label.base_b,
         })
     }
 

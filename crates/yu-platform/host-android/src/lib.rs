@@ -253,11 +253,7 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// 把会话里的待答 DIALOG 与宿主消息合并进线程安全快照(仅在变化时重建)。
 fn refresh_dialog_snapshot(engine: &Engine) {
-    let script: Vec<HostDialog> = engine
-        .pending_dialogs()
-        .iter()
-        .map(HostDialog::from_request)
-        .collect();
+    let script: Vec<HostDialog> = engine.host_dialogs();
     // 先把宿主消息取出来再锁 DIALOG_SNAPSHOT:两条锁永不嵌套,避免
     // UI 线程 answer_dialog 与本函数形成 ABBA。
     let host_dialogs = { lock_or_recover(&ALERT_SNAPSHOT).dialogs.clone() };
@@ -713,6 +709,14 @@ pub struct RunConfig {
     /// 旧行为(索引校验失配 = 启动失败);`loose` 容忍第三方补丁包的
     /// 旧索引哈希(失配告警后继续读取)。
     pub compat_mode: CompatMode,
+    /// MATH3D 位置缩放(JSON `math3d_scale`,界面名「3D 缩放系数」)。
+    ///
+    /// 官方 0.474 HD 构建(官方 0.474 HD 构建的 `FUN_00441a2c`)把 MATH3D
+    /// 位置项乘 1.28(= 1024/800;脚本 `es_Sprite` 的 `MAC.FOUT` 用
+    /// `/1.28` 抵消);0.495 SDK 与其它 800×600 构建无此缩放。
+    /// `None` = 自动扫描官方 exe 的构建指纹;`Some(v)` = 显式覆盖。
+    /// 可给 JSON 数字或数字字符串(壳的设置项是文本框,留空 = 自动)。
+    pub math3d_scale: Option<f64>,
     /// `movie_backend=media|ffmpeg` 时外置后端的具体实现路由。
     ///
     /// 与 `movie_backend` 分开是为了不改跨平台引擎枚举:引擎只认识
@@ -772,6 +776,7 @@ impl Default for RunConfig {
             render: true,
             movie_backend: yu_engine::engine::MovieBackend::Auto,
             compat_mode: CompatMode::Auto,
+            math3d_scale: None,
             movie_route: MovieRoute::Auto,
             cache_dir: None,
             tuning: yu_render_core::RenderTuning::default(),
@@ -788,7 +793,7 @@ impl RunConfig {
     /// `font_file` `font_lock` `patch` `translate` `os_sound` `audio` `backend` `fps`
     /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
-    /// `compat_mode`(auto|strict|loose)
+    /// `compat_mode`(auto|strict|loose) `math3d_scale`(3D 缩放系数)
     /// `prefetch` `prefetch_mb` `prefetch_window` `asset_cache_mb`
     /// `asset_name_fallback` `bilinear_scale` `snapshot_defer`
     /// `text_base_cache` `text_gpu` `font_fallback` `pipeline_prewarm` `png_backend`
@@ -884,6 +889,18 @@ impl RunConfig {
         }
         if let Some(v) = object.get("compat_mode").and_then(|v| v.as_str()) {
             config.compat_mode = CompatMode::parse(v)?;
+        }
+        // 3D 缩放系数(MATH3D 位置缩放):数字或数字字符串。
+        if let Some(v) = object.get("math3d_scale") {
+            let parsed = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+            if let Some(scale) = parsed {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("math3d_scale 必须是有限正数".to_string());
+                }
+                config.math3d_scale = Some(scale);
+            }
         }
         if let Some(v) = object.get("movie_backend").and_then(|v| v.as_str()) {
             let raw = v.trim().to_ascii_lowercase();
@@ -1397,6 +1414,7 @@ pub fn start_engine(
         render,
         movie_backend,
         compat_mode,
+        math3d_scale,
         movie_route,
         cache_dir,
         tuning,
@@ -1441,16 +1459,40 @@ pub fn start_engine(
     // 以为换上了其实没换)。
     let mut host_font_index = None;
     if let Some(path) = font_file.as_ref() {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("字体读取失败 {}: {e}", path.display()))?;
-        host_font_index = Some(font_bytes.len());
-        font_bytes.push(bytes);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let families = yu_font::families_from_bytes(&bytes);
+                log::info!(
+                    target: "yu-font",
+                    "[font] import file {}: {} bytes families={:?}",
+                    path.display(),
+                    bytes.len(),
+                    &families[..families.len().min(4)]
+                );
+                host_font_index = Some(font_bytes.len());
+                font_bytes.push(bytes);
+            }
+            Err(error) => {
+                log::error!(
+                    target: "yu-font",
+                    "[font] import file {} read failed: {error}",
+                    path.display()
+                );
+                return Err(format!("字体读取失败 {}: {error}", path.display()));
+            }
+        }
     }
     // 宿主字体:`dataRoot/fonts/` 必须对**所有**启动入口生效。JSON 入口
     // (`nativeInitJson`) 不经过 `init_session_with_fonts`,以前只有老接口
     // 会装载它,Tyranor 的「导入字体」因此在 JSON 路径上完全不生效。
     let host_fonts = load_host_fonts(&data_root);
     let host_font_count = host_fonts.len();
+    log::info!(
+        target: "yu-font",
+        "[font] host fonts in {}/fonts: {} file(s)",
+        data_root.display(),
+        host_font_count
+    );
     font_bytes.extend(host_fonts);
     // 统一字体选择:显式 family 优先;只给了字体文件则用该文件的 face
     // 作为默认(进清单第一项);两者都没有时,把首个已注入字体的第一
@@ -1486,6 +1528,13 @@ pub fn start_engine(
         yu_engine::engine::FontChoice::HostFont(index) => format!(" font=host[{index}]"),
         yu_engine::engine::FontChoice::Script => " font=script".to_string(),
     };
+    log::info!(
+        target: "yu-font",
+        "[font] selection:{} host_file={:?} lock={font_lock} fallback={}",
+        font_note,
+        font_file.as_ref().map(|path| path.display().to_string()),
+        tuning.font_fallback
+    );
     let font_bytes_count = font_bytes.len();
     // 自证:日志链路一旦装好就立刻打一条。新日志器**单一路径双写**
     // (logcat + 文件),所以这一条必然两边都出现,不再需要「两条出口
@@ -1570,6 +1619,7 @@ pub fn start_engine(
         local_time: yu_engine::host_clock::local_now(),
         movie_backend,
         compat: compat_mode,
+        math3d_position_scale: math3d_scale,
         ..EngineOptions::default()
     };
     // Android 注入外置后端工厂:每次 boot/restart 创建一个新的

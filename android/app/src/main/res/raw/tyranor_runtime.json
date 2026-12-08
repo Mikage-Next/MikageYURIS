@@ -89,6 +89,14 @@
         ]
       },
       {
+        "key": "math3d_scale",
+        "type": "text",
+        "title": "3D 缩放系数",
+        "default": "",
+        "maxLength": 16,
+        "description": "MATH3D 位置缩放；留空 = 自动识别官方构建指纹，填 1.28 可强制（0.474 HD 复刻）"
+      },
+      {
         "key": "font",
         "type": "text",
         "title": "字体",

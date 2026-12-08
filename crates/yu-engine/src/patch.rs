@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 
-use yu_format::text::{CharSubstitution, CodecConfig, DisplayConfig, TunnelTable};
+use yu_format::text::{CodecConfig, DisplayConfig, TunnelTable};
 use yu_format::Codec;
 use yu_vfs::LookupKey;
 
@@ -125,12 +125,12 @@ pub struct PatchProfile {
     pub tunnel: Option<TunnelTable>,
     /// 补丁自带的重映射字体(FONTCHANGER 同型;与编码路线正交)。
     pub font: Option<PatchFont>,
+    /// UniversalInjectorFramework 配置数据层适配(字符映射/整串规则/字体)。
+    pub uif: Option<crate::uif::UifProfile>,
     /// 决策来源:`cli` / `manifest` / `heuristic` / `default`。
     pub source: PatchSource,
     /// 识别证据(供日志/诊断)。
     pub evidence: Vec<String>,
-    /// Characters swapped when drawn (`uif_config.json`); any route.
-    pub substitution: Option<CharSubstitution>,
 }
 
 /// 补丁配置的来源(日志/诊断用,便于判断“为什么是这个编码”)。
@@ -167,9 +167,9 @@ impl Default for PatchProfile {
             name: Codec::Cp932,
             tunnel: None,
             font: None,
+            uif: None,
             source: PatchSource::Default,
             evidence: Vec::new(),
-            substitution: None,
         }
     }
 }
@@ -188,6 +188,9 @@ pub struct PatchFont {
     pub declared_name: Option<String>,
     /// 检测证据(进 profile.evidence)。
     pub source: String,
+    /// 是否强制全部 `FONT` 请求。`hook.ini` 补丁恒 true;UIF 只有
+    /// `spoof_creation.enable` + `override_face` 时才强制,否则只加入字体清单。
+    pub force: bool,
 }
 
 impl PatchFont {
@@ -316,6 +319,7 @@ impl PatchSelection {
             PatchKind::Auto => return detect(project),
         };
         attach_patch_font(&mut profile, project)?;
+        attach_uif(&mut profile, project)?;
         Ok(profile)
     }
 
@@ -323,17 +327,10 @@ impl PatchSelection {
     /// the scripts' text when no patch file says what it is (see
     /// [`detect_with_key`]).
     pub fn profile_with_key(self, project: &Project, key: [u8; 4]) -> Result<PatchProfile, Failure> {
-        let mut profile = match self.kind {
-            PatchKind::Auto => detect_with_key(project, Some(key))?,
-            _ => self.profile(project)?,
-        };
-        // UIF substitution works on top of any text route (its patches keep
-        // the scripts in Shift-JIS), so it is read whatever the kind.
-        if let Some(sub) = read_uif(project)? {
-            profile.evidence.push(format!("uif_config.json: {} substituted characters", sub.len()));
-            profile.substitution = Some(sub);
+        match self.kind {
+            PatchKind::Auto => detect_with_key(project, Some(key)),
+            _ => self.profile(project),
         }
-        Ok(profile)
     }
 }
 
@@ -347,13 +344,19 @@ impl PatchProfile {
         }
     }
 
-    /// 显示层配置:全局 codec + 隧道(与官方 CHS 同构,不逐文件区分)。
+    /// 显示层配置:全局 codec + 隧道 + UIF 文本变换。
     #[must_use]
     pub fn display(&self) -> DisplayConfig {
+        let transform = self
+            .uif
+            .as_ref()
+            .map(|uif| &uif.render)
+            .filter(|transform| !transform.is_empty())
+            .map(|transform| std::sync::Arc::new(transform.clone()));
         DisplayConfig {
             default: self.text_default,
             tunnel: self.tunnel.clone(),
-            substitution: self.substitution.clone(),
+            transform,
         }
     }
 
@@ -390,6 +393,7 @@ pub fn detect(project: &Project) -> Result<PatchProfile, Failure> {
 pub fn detect_with_key(project: &Project, key: Option<[u8; 4]>) -> Result<PatchProfile, Failure> {
     let mut profile = detect_route_with_key(project, key)?;
     attach_patch_font(&mut profile, project)?;
+    attach_uif(&mut profile, project)?;
     Ok(profile)
 }
 
@@ -445,6 +449,49 @@ pub fn gbk_text_votes(data: &[u8]) -> (usize, usize) {
         i += 2;
     }
     (gbk, sjis)
+}
+
+/// 把 UIF 数据层配置挂到最终 profile。
+///
+/// 识别只看工程根的 `uif_config.json` 与 UIF 顶层键,不看游戏名。
+/// `font_manager` 的字体与 `hook.ini` 补丁字体同时存在时 UIF 优先;
+/// 隧道表只在当前编码仍是 CP932 时采用(隧道是 CP932 + 查表)。
+fn attach_uif(profile: &mut PatchProfile, project: &Project) -> Result<(), Failure> {
+    let Some(uif) = crate::uif::detect(project)? else {
+        return Ok(());
+    };
+    if let Some(font) = uif.font.clone() {
+        if let Some(existing) = profile.font.as_ref() {
+            log::warn!(
+                target: "yu-font",
+                "[uif] hook.ini 补丁字体 {} 与 UIF font_manager {} 同时存在;UIF 优先",
+                existing.path.display(),
+                font.path.display()
+            );
+        }
+        profile.font = Some(font);
+    }
+    if let Some(tunnel) = uif.tunnel.clone() {
+        if profile.tunnel.is_none() {
+            if profile.execution == Codec::Cp932 {
+                profile.tunnel = Some(tunnel);
+            } else {
+                log::warn!(
+                    target: "yu-engine::uif",
+                    "[uif] tunnel_mapping 存在,但当前执行编码 {} 不是 CP932;忽略隧道",
+                    profile.execution.as_str()
+                );
+            }
+        }
+    }
+    profile.evidence.extend(uif.evidence.clone());
+    log::info!(
+        target: "yu-engine::uif",
+        "[uif] 识别到 UniversalInjectorFramework 补丁: {}",
+        uif.summary()
+    );
+    profile.uif = Some(uif);
+    Ok(())
 }
 
 fn detect_route(project: &Project) -> Result<PatchProfile, Failure> {
@@ -1147,6 +1194,7 @@ pub(crate) fn detect_patch_font_in(root: &Path) -> Result<Option<PatchFont>, Fai
         path,
         declared_name: parsed.name,
         source,
+        force: true,
     }))
 }
 
@@ -1285,31 +1333,6 @@ fn read_manifest(project: &Project) -> Result<Option<PatchProfile>, Failure> {
     Ok(Some(profile))
 }
 
-/// The `character_substitution` table of a UniversalInjectorFramework
-/// patch (`uif_config.json` next to the exe), when it is enabled.
-fn read_uif(project: &Project) -> Result<Option<CharSubstitution>, Failure> {
-    let Some(bytes) = read_any(project, b"uif_config.json", "uif_config.json")? else {
-        return Ok(None);
-    };
-    Ok(uif_substitution(&bytes))
-}
-
-/// Parses a `uif_config.json`; `None` when the feature is off or empty.
-/// Keys other than the two character strings (`remain`, `repeat`...) are
-/// bookkeeping of the patch tools; UIF itself ignores them.
-#[must_use]
-pub fn uif_substitution(bytes: &[u8]) -> Option<CharSubstitution> {
-    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
-    let value = json::parse(text).ok()?;
-    let feature = value.as_object()?.get("character_substitution")?.as_object()?;
-    if feature.get("enable").and_then(json::Value::as_bool) != Some(true) {
-        return None;
-    }
-    let chars = |key: &str| feature.get(key).and_then(json::Value::as_str).unwrap_or("").to_string();
-    let sub = CharSubstitution::from_pairs(&chars("source_characters"), &chars("target_characters"));
-    (!sub.is_empty()).then_some(sub)
-}
-
 fn parse_codec_object(value: &json::Value) -> Result<CodecConfig, Failure> {
     let object = value
         .as_object()
@@ -1414,23 +1437,6 @@ fn read_any(
 pub fn describe(project: &Project) -> Result<String, Failure> {
     let profile = detect(project)?;
     Ok(format!("{} evidence={:?}", profile.summary(), profile.evidence))
-}
-
-#[cfg(test)]
-mod uif_tests {
-    use super::*;
-
-    #[test]
-    fn uif_pairs_by_position_only_when_enabled() {
-        let on = r#"{"character_substitution":{"enable":true,"source_characters":"堯業輩","target_characters":"啊业","remain":["唎"]}}"#;
-        let sub = uif_substitution(on.as_bytes()).unwrap();
-        assert_eq!(sub.len(), 2);
-        assert_eq!(sub.apply('堯'), '啊');
-        assert_eq!(sub.apply('業'), '业');
-        assert_eq!(sub.apply('輩'), '輩');
-        assert!(uif_substitution(on.replace("true", "false").as_bytes()).is_none());
-        assert!(uif_substitution(b"{}").is_none());
-    }
 }
 
 #[cfg(test)]

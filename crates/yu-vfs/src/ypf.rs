@@ -47,6 +47,8 @@
 //! - 名字 key 不是 0xFF 的包仍会产出告警(`is_verified` 只认 0xFF)。
 //! - WZ 载荷反变换按 RxYuris `DecodeFile_WZ` 实现,但**无真包样本**,
 //!   置信度 `Likely`;只在标准 zlib/Snappy 都失败后尝试。
+//! - 部分 v500 商业包写成「2 字节 zlib 头 + 裸 deflate,无 Adler 尾」
+//!   (`<v555-yurilove>` 的 `ysc.ybn` 实测);标准 zlib 失败后按此结构兜底。
 //! - EXE 内嵌 YPF 已支持(`MZ` → `YSER+header_size` → `YPF\0`),v408
 //!   真实 installer 样本 28/28 条闭合。
 //! - 旧 NUL-XOR 方言本机无真样本(DIV-002),结构不匹配一律
@@ -54,6 +56,7 @@
 
 use crate::{missing, Codec, DataSource, DirTree, Entry, LookupKey};
 use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -602,6 +605,13 @@ pub enum YpfDialect {
     /// 旧参考实现的 NUL 结尾 XOR 名字方言。**本机无真样本**(DIV-002);
     /// 本版本**不会产出**该变体(结构不匹配一律 Err)。
     NulXor { index_start: usize, key: u8 },
+    /// 零条目包(`entryCount=0`):没有索引可裁决,也没有条目可校验。
+    ///
+    /// 证据:官方商业样本 `<v486-exstiaf>`(2025-05-06)的
+    /// `pac/config.ypf` 只有 32 字节头(version=486、entryCount=0、
+    /// +0x0C=0x20),官方 exe 随包正常启动;故按「合法空挂载」处理。
+    /// 该形态没有布局证据,`is_verified` 恒 false;手册无页。
+    Empty,
 }
 
 impl YpfDialect {
@@ -611,6 +621,7 @@ impl YpfDialect {
             YpfDialect::Crc32U32 { .. } => "crc32-u32",
             YpfDialect::Other { .. } => "other",
             YpfDialect::NulXor { .. } => "nul-xor",
+            YpfDialect::Empty => "empty",
         }
     }
 
@@ -856,13 +867,48 @@ impl YpfSource {
         // 版本号只记录到 `YpfHeader`;布局由固定候选 + 结构校验裁决。
         let _ = VERIFIED_MAX_VERSION;
         if entry_count == 0 {
-            return Err(
-                Diag::unimplemented(code::vfs::YPF_UNSUPPORTED, Boundary::Data)
-                    .at_data(path_bytes(&path), 8)
-                    .with_detail(
-                        "entryCount=0: empty-pack semantics are unobserved; refusing to guess",
-                    ),
-            );
+            // 空包 = 合法空挂载。证据:官方商业样本 `<v486-exstiaf>`
+            // (2025-05-06)pac/config.ypf 仅 32 字节头(version=486、
+            // entryCount=0、+0x0C=0x20),官方 exe 随包正常启动。
+            // 没有条目可参与布局裁决,profile 仅作占位;+0x0C 原样保留
+            // (无索引可判定它是绝对 dataStart 还是相对索引长度)。
+            let profile = candidate_profiles()[0];
+            return Ok(Self {
+                path,
+                codec,
+                base_offset,
+                header: YpfHeader {
+                    version,
+                    entry_count,
+                    data_start: dir_or_index,
+                    reserved,
+                    file_len,
+                },
+                dialect: YpfDialect::Empty,
+                profile,
+                stats: YpfParseStats {
+                    declared_entries: 0,
+                    parsed_entries: 0,
+                    index_start: HEADER_LEN,
+                    index_bytes: 0,
+                    consumed_bytes: 0,
+                    closed: true,
+                    name_hash_matches: 0,
+                    name_key: 0xFF,
+                    profile,
+                    meta_len: profile.meta_len(),
+                    type_counts: Vec::new(),
+                    compressed_entries: 0,
+                },
+                entries: Vec::new(),
+                lookup: HashMap::new(),
+                lookup_ci: HashMap::new(),
+                tree: DirTree::new(),
+                file: Mutex::new(file),
+                warnings: Vec::new(),
+                checksum_policy,
+                loose_warned: AtomicBool::new(false),
+            });
         }
         // V7:条目数上限 = 引擎的 99,999。
         if entry_count as usize > MAX_ENTRY_COUNT {
@@ -1773,6 +1819,19 @@ fn decompress_payload(
         Ok(out) => return Ok(out),
         Err(error) => error,
     };
+    // v500 商业包的另一写法:2 字节 zlib 头 + 裸 deflate,无 Adler 尾。
+    // 证据:`<v555-yurilove>`(2026-12-06)`pac/ysbin.ypf` 的 `ysc.ybn`:
+    // csize=4113/usize=11102,从 +2 裸 inflate 正好消费 4111 字节,
+    // 末尾没有校验尾;索引 payloadHash=murmur2(存储字节) 已通过。
+    // 只在标准 zlib 失败后尝试,且要求裸 deflate 吃完全部输入。
+    let raw_zlib_error = if looks_like_zlib_header(raw) {
+        match zlib_header_raw_payload(raw, expected) {
+            Ok(out) => return Ok(out),
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
     let snappy_error = match snappy_payload(raw, expected) {
         Ok(out) => return Ok(out),
         Err(error) => error,
@@ -1782,6 +1841,9 @@ fn decompress_payload(
             if let Ok(out) = zlib_payload(&unscrambled, expected) {
                 return Ok(out);
             }
+            if let Ok(out) = zlib_header_raw_payload(&unscrambled, expected) {
+                return Ok(out);
+            }
             if let Ok(out) = snappy_payload(&unscrambled, expected) {
                 return Ok(out);
             }
@@ -1789,11 +1851,71 @@ fn decompress_payload(
         }
         None => "",
     };
+    let raw_zlib_note = raw_zlib_error
+        .map(|error| format!("; zlib(no-adler): {error}"))
+        .unwrap_or_default();
     Err(Diag::fatal(code::vfs::YPF_DECOMPRESS, Boundary::Data)
         .at_data(origin.to_vec(), offset)
         .with_detail(format!(
-            "zlib: {zlib_error}; snappy: {snappy_error}{wz_note}"
+            "zlib: {zlib_error}{raw_zlib_note}; snappy: {snappy_error}{wz_note}"
         )))
+}
+
+/// 合法 zlib 头:CM=8(deflate)、CINFO<=7、FCHECK 闭合,且不带 FDICT。
+fn looks_like_zlib_header(raw: &[u8]) -> bool {
+    raw.len() >= 2
+        && raw[0] & 0x0f == 8
+        && raw[0] >> 4 <= 7
+        && raw[1] & 0x20 == 0
+        && u16::from_be_bytes([raw[0], raw[1]]) % 31 == 0
+}
+
+/// 「2 字节 zlib 头 + 裸 deflate,无 Adler 尾」。
+///
+/// 只接受裸 deflate 把 `raw[2..]` **全部吃完**的形态:标准 zlib 带
+/// Adler 尾时裸解码会剩 4 字节,不会命中这里,避免放宽标准校验。
+fn zlib_header_raw_payload(raw: &[u8], expected: u32) -> Result<Vec<u8>, String> {
+    if !looks_like_zlib_header(raw) {
+        return Err("不是 zlib 头".to_string());
+    }
+    let body = &raw[2..];
+    let mut decoder = Decompress::new(false);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut consumed = 0usize;
+    loop {
+        let before_in = decoder.total_in();
+        let before_out = decoder.total_out();
+        let status = decoder
+            .decompress(&body[consumed..], &mut buf, FlushDecompress::Finish)
+            .map_err(|error| format!("裸 deflate 失败: {error}"))?;
+        let produced = (decoder.total_out() - before_out) as usize;
+        consumed += (decoder.total_in() - before_in) as usize;
+        out.extend_from_slice(&buf[..produced]);
+        if out.len() > expected as usize {
+            return Err(format!(
+                "裸 deflate 超长: 已解 {} 字节,索引声明 {}",
+                out.len(),
+                expected
+            ));
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if produced == 0 && consumed >= body.len() {
+            return Err("裸 deflate 未闭合: 输入已耗尽".to_string());
+        }
+    }
+    if consumed != body.len() {
+        return Err(format!(
+            "裸 deflate 后仍有 {} 字节尾随数据,不是无 Adler 形态",
+            body.len() - consumed
+        ));
+    }
+    if out.len() != expected as usize {
+        return Err(format!("解压 {} 字节,索引声明 {}", out.len(), expected));
+    }
+    Ok(out)
 }
 
 fn zlib_payload(raw: &[u8], expected: u32) -> Result<Vec<u8>, String> {
@@ -2135,6 +2257,48 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// 零条目包:官方商业样本 `pac/config.ypf` 的 32 字节头必须按空挂载
+    /// 打开(不是 Unimplemented),且不产出任何条目、查找落空。
+    #[test]
+    fn open_zero_entry_pack_as_empty_mount() {
+        use std::fs;
+
+        let base = std::env::var_os("YURIS_TEST_TMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp")
+            });
+        let dir = base.join(format!("yu-vfs-empty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ypf");
+
+        // 官方样本逐字节形态:YPF\0 + version=486 + entryCount=0 +
+        // +0x0C=0x20 + 16 字节保留。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"YPF\0");
+        bytes.extend_from_slice(&486u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        assert_eq!(bytes.len(), HEADER_LEN);
+        fs::write(&path, &bytes).unwrap();
+
+        let source = YpfSource::open(&path, Codec::Cp932).unwrap();
+        assert_eq!(source.dialect(), YpfDialect::Empty);
+        assert_eq!(source.dialect().as_str(), "empty");
+        assert!(!source.dialect().is_verified());
+        assert_eq!(source.header().version, 486);
+        assert_eq!(source.header().entry_count, 0);
+        assert_eq!(source.header().data_start, HEADER_LEN as u32);
+        assert!(source.entries().is_empty());
+        assert_eq!(source.stats().parsed_entries, 0);
+        assert!(source.stats().closed);
+        let key = LookupKey::new(br"ysbin\yst00001.ybn", Codec::Cp932).unwrap();
+        assert!(source.open(&key).is_err(), "空包不能命中任何条目");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn v004_and_v010_length_tables_are_selectable() {
         // V004 对长度 3/6 是恒等,V000 会映射成 0x48/0x35。
@@ -2277,6 +2441,37 @@ mod tests {
 
         let err = decompress_payload(&packed, raw.len() as u32 + 1, b"t", 0).unwrap_err();
         assert_eq!(err.code, code::vfs::YPF_DECOMPRESS);
+    }
+
+    /// v500 商业包写法:2 字节 zlib 头 + 裸 deflate,没有 4 字节 Adler 尾。
+    #[test]
+    fn decompress_payload_accepts_zlib_header_without_adler() {
+        use std::io::Write as _;
+        let raw = b"no-adler zlib payload".repeat(64);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+        enc.write_all(&raw).unwrap();
+        let mut packed = enc.finish().unwrap();
+        assert!(looks_like_zlib_header(&packed));
+        packed.truncate(packed.len() - 4);
+
+        let out = decompress_payload(&packed, raw.len() as u32, b"t", 0).expect("no-adler zlib");
+        assert_eq!(out, raw);
+
+        let err = decompress_payload(&packed, raw.len() as u32 + 1, b"t", 0).unwrap_err();
+        assert_eq!(err.code, code::vfs::YPF_DECOMPRESS);
+    }
+
+    /// 标准 zlib 带 Adler 时,裸 deflate 会剩 4 字节,不得被无尾兜底接收。
+    #[test]
+    fn decompress_payload_rejects_standard_zlib_with_bad_adler() {
+        use std::io::Write as _;
+        let raw = b"adler mismatch payload";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+        enc.write_all(raw).unwrap();
+        let mut packed = enc.finish().unwrap();
+        let last = packed.len() - 1;
+        packed[last] ^= 0xFF;
+        assert!(decompress_payload(&packed, raw.len() as u32, b"t", 0).is_err());
     }
 
     /// v500 商业包负载校验 = xxh32(存储字节, seed 0)。

@@ -40,7 +40,7 @@
 >
 > E-mote 家族因未找到非官方语料、只能以官方 DLL 为 oracle，主线暂缓，依赖 E-mote 的角色可能不显示。
 
-> **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
+> **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、UIF 数据层（`uif_config.json` / `uif_config.dat`）、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
 
 ## 简介
 
@@ -121,22 +121,7 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 位图字形（v555 官方中文/多语言） | 正文用预制字形页：`cgsys_cn/font/font_c20/fnt_s20_nNN` → `CGACT[COPY2]` 按 30 px 字格抠格（X/X2、Y/Y2 含端点，纹理 31×31）→ `MEIDO` 着色 → `MERGE2` 盖到正文/人名层；内核逐轮重新抠格并降级为持久文本图像，避免跨帧外字链丢失（8b58feb，`<v555-4>` 取证） |
 | 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
 | 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
-| 缺字回退 | 翻译模式自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
-
-
-## 演示
-
-| 0.454 · 对话 | 0.466 · 对话 | 0.474 · 标题画面 |
-| :---: | :---: | :---: |
-| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 对话" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 对话" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 标题画面" height="150"></a> |
-| **0.481 · 标题画面** | **0.481 · 对话** | **0.494 · 对话** |
-| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 标题画面" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 对话" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 对话" height="150"></a> |
-| **0.500 · 标题画面** | **0.500 · 对话** | **0.555 · 对话** |
-| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 标题画面" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 对话" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 对话" height="150"></a> |
-| **0.555 · 官方中文** | **0.263 · 对话** | **0.263 · 标题画面** |
-| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 官方中文" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 对话" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 标题画面" height="150"></a> |
-| **0.289 · 对话** | **0.290 · 对话** | **0.555 · 视频播放** |
-| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 对话" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 对话" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 视频播放" height="150"></a> |
+| 缺字回退 | 翻译模式与非 CP932 补丁路线（GBK/Big5/CP949/CP1252/UTF-8）自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
 
 
 ## 下载
@@ -290,18 +275,12 @@ flowchart LR
 | 运行时翻译 | `--translate` + `translate.json`（CP932 自动扩隧道，UTF-8 直写） | 只替换文件内条目，不写回数据；目标 codec 跟随当前 `--patch` |
 | 补丁字体  | `hook.ini` + ttf（自动检测）          | CP932 载体字重映射；启动时强制注入全部 `FONT` 请求                            |
 | v555 原生多语言 | `config.sd` 语言号 → `scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/` | CP932 / GBK / Big5；不是 `--patch` 汉化路线 |
+| UIF 数据层 | `uif_config.json` / `uif_config.dat`（自动识别） | UniversalInjectorFramework 的字符替换、文本规则、SJIS 隧道、补丁字体、窗口标题在渲染层生效；代理 DLL 注入不执行 |
 | 不支持    | —                                     | exe / DLL 注入类补丁（如 `setdll` 挂 `MyDll.dll` 换字体）；自动打包（回写 YPF 封包）——本内核只读封包，补丁走散盘 `ysbin/` 或运行时 `translate.json` |
 
 > v555 原生多语言不是 `--patch` 汉化路线：`scenario/`、`sc_cn_scenario/`、
 > `sc_tw_scenario/` 三份变体由 `config.sd` 的语言号选择，codec 分别为
 > CP932 / GBK / Big5；`--patch gbk` 只用于汉化补丁/旧工程。
-
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK 汉化"><br><sub><b>GBK 汉化</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS 隧道"><br><sub><b>SJIS 隧道</b></sub></td>
-</tr>
-</table>
 
 ## Android
 
@@ -311,8 +290,6 @@ so + 轻量 Java 壳
 - 安装后选游戏目录即可运行；存档写 `<游戏目录>/save/`，`.sd` 与桌面字节一致。
 - 输入：触摸 = 鼠标左键，双指上下滑 = 滚轮，右下角切换虚拟光标。
 - 退出：脚本 `END` 后回到配置界面。
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android 宿主实机运行" width="720"></p>
 
 ## 架构
 

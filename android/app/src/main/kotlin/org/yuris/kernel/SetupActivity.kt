@@ -102,6 +102,12 @@ class SetupActivity : AppCompatActivity() {
             val prefs = context.getSharedPreferences(PREFS, MODE_PRIVATE)
             SettingsPrefs.migrateLegacy(prefs, context.applicationContext)
             val settings = SettingsPrefs.resolve(prefs, context.applicationContext, gameDir)
+            Log.i(
+                "yu-android",
+                "library: intent game=$gameDir fontPath=${settings.fontPath}" +
+                    " family='${settings.fontFamily}' lock=${settings.fontLock}" +
+                    " fallback=${settings.fontFallback}",
+            )
             val intent = Intent(context, MainActivity::class.java)
             intent.putExtra(MainActivity.EXTRA_GAME_DIR, gameDir)
             intent.putExtra(
@@ -120,6 +126,7 @@ class SetupActivity : AppCompatActivity() {
             intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, settings.gpuBackend)
             intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, settings.movieBackend)
             intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, settings.compatMode)
+            intent.putExtra(MainActivity.EXTRA_MATH3D_SCALE, settings.math3dScale)
             intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, settings.mouseMode)
             intent.putExtra(MainActivity.EXTRA_FPS, settings.fps)
             intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, settings.debugLog)
@@ -277,9 +284,13 @@ class SetupActivity : AppCompatActivity() {
     }
 
     fun onFontPicked(uri: Uri) {
-        val result = StoragePaths.resolveFile(this, uri)
+        // 复制进 app 私有目录再交给内核:SAF 授权/裸路径在 Android 11+ 与
+        // OEM 文件管理器(vivo 等)上不可靠,复制后与 ROM/版本无关。
+        Log.i(TAG, "setup: onFontPicked uri=$uri")
+        val result = StoragePaths.importFont(this, uri)
+        Log.i(TAG, "setup: onFontPicked result path=${result.path} error=${result.error}")
         if (result.path == null) {
-            state.status = result.error ?: t("无法解析该位置的路径")
+            state.status = result.error ?: t("无法读取所选字体")
         } else {
             val file = File(result.path)
             state.fontPath = file.absolutePath
@@ -291,6 +302,12 @@ class SetupActivity : AppCompatActivity() {
             // 选择器返回会触发 onResume 的 reload;不在这里立即落盘,
             // 刚导入的字体就会被旧的 SharedPreferences 值冲掉。
             state.saveOverrides()
+            Log.i(
+                TAG,
+                "setup: font state updated fontPath=${state.fontPath}" +
+                    " importedName=${state.importedFontName} family='${state.fontFamily}'" +
+                    " gameDir=${state.gameDir}",
+            )
         }
     }
 
@@ -422,6 +439,12 @@ class SetupActivity : AppCompatActivity() {
 
     fun launchGame() {
         val gameDir = state.gameDir ?: return
+        Log.i(
+            TAG,
+            "setup: launchGame gameDir=$gameDir fontPath=${state.fontPath}" +
+                " family='${state.fontFamily}' lock=${state.fontLock}" +
+                " fallback=${state.fontFallback} external=${state.externalSession}",
+        )
         // 安卓壳不再提供系统默认字体;手动启动必须先选/导入字体。
         // Tyranor 外部会话由宿主决定配置,不在这里拦。
         if (!state.externalSession &&
@@ -447,6 +470,7 @@ class SetupActivity : AppCompatActivity() {
         intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, state.gpuBackend)
         intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, state.movieBackend)
         intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, state.compatMode)
+        intent.putExtra(MainActivity.EXTRA_MATH3D_SCALE, state.math3dScale)
         intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, state.mouseMode)
         intent.putExtra(MainActivity.EXTRA_FPS, state.fps)
         intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, state.debugLog)
@@ -606,6 +630,9 @@ class SetupActivity : AppCompatActivity() {
         optString(values, "compat_mode")?.takeIf {
             it == "auto" || it == "strict" || it == "loose"
         }?.let { state.compatMode = it }
+        optString(values, "math3d_scale")?.let {
+            state.math3dScale = SettingsPrefs.validateMath3dScale(it)
+        }
         optString(values, "font")?.let(::applyTyranorFont)
         if (values.opt("font_lock") is Boolean) {
             state.fontLock = values.optBoolean("font_lock", state.fontLock)
