@@ -90,6 +90,11 @@ fn main(@builtin(local_invocation_index) tid: u32) {
                 ),
             );
         }
-        workgroupBarrier();
+        // Mikage: workgroupBarrier() only orders workgroup memory (Metal:
+        // mem_threadgroup), not storage-texture stores. Without a texture
+        // fence a later draw (fill) and an earlier one (outline/shadow)
+        // hitting the same texel from different threads land in any order
+        // on Apple GPUs, so whole glyphs came out in the outline colour.
+        textureBarrier();
     }
 }
