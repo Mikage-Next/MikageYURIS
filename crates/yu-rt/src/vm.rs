@@ -208,6 +208,17 @@ pub struct BootConfig {
     /// 识别(证据:`docs/divergences/DIV-GFX-103` 与官方运行时 `SPL101`
     /// 层实测 `size=(1025,769) pos=(0,0)`)。
     pub math3d_position_scale: f64,
+    /// `VARINFO[SJISCODE]` 的汉化补丁伪码(仅当官方 exe 确实把该处理体
+    /// 改成固定返回值时由宿主注入)。
+    ///
+    /// 证据:`<v555-pieces>` 汉化 exe VA `0x455b10` 是 `mov eax,0x824F`,
+    /// 官方 v555 原版 exe 仍是 `(lead << 8) | trail`。该伪码是**引擎构建
+    /// 差异**,由宿主扫描官方 exe 指纹后注入(`yu_engine::sjis_remap`);
+    /// `None` = 官方语义。不能按“词法器脚本里出现 CP932 范围常量”猜:
+    /// 官方 v555 的剧本词法器同样按 CP932 前导范围编译,但它的
+    /// `全角文字表示処理.txt`(字形页计算)依赖**真实字符码**;
+    /// 把伪码全局注入会让所有汉字落到同一字形格(实机表现为一排点)。
+    pub sjis_lead_remap: Option<u16>,
     /// 事件流记录开关(默认开;golden/测试/对拍依赖完整事件流)。嵌入宿主
     /// 跑真实游戏时可关:`Command` 事件的窗口预求值是分派热路径的最大开销
     /// (每个窗口求值两遍)。关闭时 `Diag` 事件与挂号计数照常产出。
@@ -257,6 +268,7 @@ impl Default for BootConfig {
             disk_free_bytes: None,
             rng_seed: 5489,
             math3d_position_scale: 1.0,
+            sjis_lead_remap: None,
             // 事件流记录开关(默认开;结构体字段文档有完整说明)。
             record_events: true,
             codecs: CodecConfig::default(),
@@ -557,6 +569,16 @@ pub struct Vm {
     /// 处理器不得直接比较 `tables.boot.yscm.version`(见
     /// [`crate::semantics::SemanticProfile`])。
     semantics: crate::semantics::SemanticProfile,
+    /// 数据源是否以宽松模式装载(补丁包存在索引校验失配;见
+    /// `yu_engine::engine::CompatMode`)。
+    ///
+    /// 宽松模式下额外允许 `0x4d` 表达式窗口按**自定界**补读:汉化/重打包
+    /// 脚本的窗口 `length` 可能停留在旧值,官方引擎不把它当硬边界(与
+    /// v555 的 `RecordDelimited` 同一取证结论,见 DIV-RT-068)。
+    /// 证据(0.412 汉化样本,`<v555-…>` 同族形态):`確認済.txt:SYSTEM@1`
+    /// 窗口 18 字节、首记录 `4d 12 00` 自声明 18 字节负载,结束引号在窗口
+    /// 之外;官方 exe 正常启动,严格按窗口切片会误报 `rt.expr.malformed`。
+    data_loose: bool,
     /// `GOSUB`/`GO` 常量标签按调用点缓存(`(script_id, pc)` → 目标)。
     /// 标签表在启动装载后不变,窗口内无变量引用 ⇒ 每次结果相同。
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
@@ -927,6 +949,7 @@ impl Vm {
             aux,
             tables,
             semantics,
+            data_loose: false,
             label_cache: rustc_hash::FxHashMap::default(),
             scheduler: Scheduler::new(),
             store: {
@@ -984,7 +1007,7 @@ impl Vm {
             text: crate::text::TextState::with_codec(cfg.display.default),
             text_layer_probe: None,
             script_codec: cfg.codecs.script,
-            sjis_lead_remap: None,
+            sjis_lead_remap: cfg.sjis_lead_remap,
             name_codec: cfg.codecs.name,
             display: cfg.display,
             translation: cfg.translation,
@@ -1042,7 +1065,6 @@ impl Vm {
         let restore = vm.build_globals_restore();
         vm.globals_restore = restore;
         vm.apply_script_locals(script_id);
-        vm.detect_legacy_cp932_lexer();
 
         vm.exec.insert(
             MAIN_TASK_ID.to_string(),
@@ -1228,6 +1250,20 @@ impl Vm {
     /// `tables().boot.yscm.version`。
     pub fn semantics(&self) -> crate::semantics::SemanticProfile {
         self.semantics
+    }
+
+    /// 标记数据源以宽松模式装载(`CompatMode::Loose`)。
+    ///
+    /// 只在**已确认存在补丁负载**(索引校验失配)时由引擎在启动后注入;
+    /// 影响 `fill_cmd` 的 `0x4d` 窗口自定界补读(见 [`Vm::data_loose`])。
+    /// 严格/原始数据保持 `false`,遇坏窗口仍按 `rt.expr.malformed` 报错。
+    pub fn set_data_loose(&mut self, loose: bool) {
+        self.data_loose = loose;
+    }
+
+    /// 当前是否按宽松数据模式运行。
+    pub fn data_loose(&self) -> bool {
+        self.data_loose
     }
 
     /// 可变表集合(预装载脚本 / 诊断用)。
@@ -1836,73 +1872,6 @@ impl Vm {
     /// 执行层全局 codec(字符串操作/标签/存档;不按脚本切)。
     pub(crate) fn script_text_codec(&self, _script_id: u32) -> yu_format::Codec {
         self.script_codec
-    }
-
-    /// 汉化补丁自检:执行文本不是 CP932,但剧本词法器仍按 CP932 前导
-    /// 范围编译时,启用 `VARINFO[SJISCODE]` 的伪码映射。
-    ///
-    /// 证据:`<v555-pieces>` 汉化 exe(v555)VA `0x455b10` 把
-    /// `shl eax,8 / movzx ecx,[edx+1] / add eax,ecx` 改成
-    /// `mov eax,0x824F`;对应汉化包没有重编译
-    /// `es_scenario_lexer.yst`(仍判 `0x81..0x9F`/`0xE0..0xFC`)。
-    /// 自检按**数据**而不是游戏名:词法器脚本里出现 CP932 范围常量
-    /// `129/159/224/252` 才启用;原生 GBK 词法器(如 `<v555-2>`)
-    /// 出现 `129/198/201/252`,不启用。
-    fn detect_legacy_cp932_lexer(&mut self) {
-        use crate::semantics::SjisCodeMode;
-        if self.semantics.varinfo_sjis != SjisCodeMode::FirstChar
-            || self.script_codec == yu_format::Codec::Cp932
-        {
-            return;
-        }
-        let entries: Vec<(u32, Vec<u8>)> = self
-            .tables
-            .boot
-            .scripts
-            .entries
-            .iter()
-            .map(|e| (e.index, e.path.clone()))
-            .collect();
-        let mut hit = None;
-        'outer: for pass in 0..2 {
-            for (sid, path) in &entries {
-                let lower = String::from_utf8_lossy(path).to_ascii_lowercase();
-                let wanted = if pass == 0 {
-                    lower.contains("lexer")
-                } else {
-                    lower.contains("scenario")
-                };
-                if !wanted {
-                    continue;
-                }
-                let Ok(script) = self
-                    .tables
-                    .load_script(self.src.as_ref(), *sid)
-                    .map(|s| s.clone())
-                else {
-                    continue;
-                };
-                let style = script_lead_range_style(&script, &self.tables.boot.yscm);
-                if style != LeadRangeStyle::None {
-                    hit = Some((style, self.tables.script_path(*sid)));
-                    break 'outer;
-                }
-            }
-        }
-        let Some((style, path)) = hit else { return };
-        if style == LeadRangeStyle::Cp932 {
-            self.sjis_lead_remap = Some(0x824F);
-            self.emit_diag(diag::info(
-                code::rt::SYSVAR_COMPAT,
-                Boundary::Script,
-                format!(
-                    "汉化补丁兼容:执行文本 codec={:?},剧本词法器 {path} 仍按 CP932 \
-                     前导范围编译;`VARINFO[SJISCODE]` 按官方汉化 exe 补丁返回 0x824F\
-                     (证据:VA 0x455b10 mov eax,0x824F)",
-                    self.script_codec
-                ),
-            ));
-        }
     }
 
     /// 路径/文件名 codec。
@@ -2680,7 +2649,8 @@ impl Vm {
         };
         cmd.windows.clear();
         let record_delimited = self.semantics.window_payload
-            == crate::semantics::WindowPayloadMode::RecordDelimited;
+            == crate::semantics::WindowPayloadMode::RecordDelimited
+            || self.data_loose;
         let window_codec = self.script_codec;
         // 555 自定界补读的窗口(只报一次;记录 (参数槽, 声明长度, 实际长度))。
         let mut stale_windows: Vec<(u8, u32, u32)> = Vec::new();
@@ -2807,7 +2777,7 @@ impl Vm {
                     Boundary::Format,
                     format!(
                         "s{} pc={}:窗口参数 {kind} 的 length={declared} 小于记录自定界 \
-                         {actual} 字节;已按界定符补读(v555;汉化/重打包遗留元数据,\
+                         {actual} 字节;已按界定符补读(汉化/重打包遗留元数据,\
                          见 DIV-RT-068)",
                         st.script_id, st.pc
                     ),
@@ -3685,115 +3655,6 @@ fn build_param_plans(
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LeadRangeStyle {
-    None,
-    Cp932,
-    Gbk,
-}
-
-/// 扫描一个已编译脚本,判断剧本词法器里的前导字节范围常量。
-///
-/// CP932 形态:`129..159 || 224..252`;GBK 形态:`129..198 || 201..252`。
-/// 只在**同一脚本**内同时出现 `VARINFO[SJISCODE]` 与四个范围常量才判定,
-/// 避免普通脚本里的数值误命中。
-fn script_lead_range_style(
-    script: &crate::tables::ScriptFile,
-    yscm: &crate::tables::YscmTable,
-) -> LeadRangeStyle {
-    let mut nums = Vec::new();
-    let mut has_sjis = false;
-    for pc in 0..script.group_count() {
-        if let Some(group) = script.group(pc) {
-            if let Some(cmd) = yscm.command(group.opcode) {
-                if cmd.name == "VARINFO" {
-                    for w in script.group_windows(pc) {
-                        if cmd
-                            .params
-                            .get(w.kind as usize)
-                            .is_some_and(|p| p.name == "SJISCODE")
-                        {
-                            has_sjis = true;
-                        }
-                    }
-                }
-            }
-        }
-        for w in script.group_windows(pc) {
-            let Some(payload) = script.window_payload(w) else {
-                continue;
-            };
-            let Ok(instrs) = crate::expr::decode(payload) else {
-                continue;
-            };
-            for ins in &instrs {
-                if let Some(n) = int_immediate(ins) {
-                    nums.push(n);
-                }
-            }
-        }
-    }
-    if !has_sjis {
-        return LeadRangeStyle::None;
-    }
-    lead_range_style_from_numbers(nums)
-}
-
-fn lead_range_style_from_numbers<I: IntoIterator<Item = i64>>(nums: I) -> LeadRangeStyle {
-    let mut n129 = false;
-    let mut n159 = false;
-    let mut n198 = false;
-    let mut n201 = false;
-    let mut n224 = false;
-    let mut n252 = false;
-    for n in nums {
-        match n {
-            129 => n129 = true,
-            159 => n159 = true,
-            198 => n198 = true,
-            201 => n201 = true,
-            224 => n224 = true,
-            252 => n252 = true,
-            _ => {}
-        }
-    }
-    let cp932 = n129 && n252 && n159 && n224;
-    let gbk = n129 && n252 && n198 && n201;
-    match (cp932, gbk) {
-        (true, false) => LeadRangeStyle::Cp932,
-        (false, true) => LeadRangeStyle::Gbk,
-        // 两种范围同时出现 ⇒ 词法器形态不明,不猜。
-        _ => LeadRangeStyle::None,
-    }
-}
-
-fn int_immediate(ins: &crate::expr::RawInstr) -> Option<i64> {
-    match (ins.op, ins.payload.len()) {
-        (0x42, 1) => Some(i64::from(ins.payload[0] as i8)),
-        (0x57, 2) => Some(i64::from(i16::from_le_bytes([
-            ins.payload[0],
-            ins.payload[1],
-        ]))),
-        (0x49, 4) => Some(i64::from(i32::from_le_bytes([
-            ins.payload[0],
-            ins.payload[1],
-            ins.payload[2],
-            ins.payload[3],
-        ]))),
-        (0x4c, 8) => Some(i64::from_le_bytes([
-            ins.payload[0],
-            ins.payload[1],
-            ins.payload[2],
-            ins.payload[3],
-            ins.payload[4],
-            ins.payload[5],
-            ins.payload[6],
-            ins.payload[7],
-        ])),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3817,45 +3678,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lead_range_style_distinguishes_cp932_and_gbk_lexers() {
-        assert_eq!(
-            lead_range_style_from_numbers([129, 159, 224, 252, 7, 256]),
-            LeadRangeStyle::Cp932
-        );
-        assert_eq!(
-            lead_range_style_from_numbers([129, 198, 201, 252, 7, 256]),
-            LeadRangeStyle::Gbk
-        );
-        assert_eq!(
-            lead_range_style_from_numbers([129, 159, 198, 201, 224, 252]),
-            LeadRangeStyle::None,
-            "两套范围同时出现 = 词法器形态不明,不启用补丁兼容"
-        );
-        assert_eq!(
-            lead_range_style_from_numbers([129, 252, 159]),
-            LeadRangeStyle::None
-        );
-    }
-
-    #[test]
-    fn int_immediate_decodes_all_integer_widths() {
-        let ins = |op, payload: Vec<u8>| crate::expr::RawInstr {
-            offset: 0,
-            op,
-            payload,
-        };
-        assert_eq!(int_immediate(&ins(0x42, vec![0x7f])), Some(127));
-        assert_eq!(int_immediate(&ins(0x42, vec![0xff])), Some(-1));
-        assert_eq!(int_immediate(&ins(0x57, vec![0x81, 0x00])), Some(129));
-        assert_eq!(
-            int_immediate(&ins(0x57, vec![0xc6, 0x00])),
-            Some(198)
-        );
-        assert_eq!(
-            int_immediate(&ins(0x49, vec![0xfc, 0x00, 0x00, 0x00])),
-            Some(252)
-        );
-        assert_eq!(int_immediate(&ins(0x4d, vec![0x22])), None);
-    }
 }
