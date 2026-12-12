@@ -1,6 +1,6 @@
 ---
 name: yuris-translation
-description: Translate YU-RIS games from the `translate.json` produced by `yu-cli export --format translate-json`. Use this whenever the user asks to translate or 汉化 a YU-RIS game, fill/repair a translate.json, keep 角色名统一 (character-name consistency), translate 剧情/台词 (scenario or dialogue), or validate a translation before importing it. It covers character glossary rules, plot translation style, control-token preservation, and per-codec (CP932/GBK/Big5) encoding checks.
+description: Translate YU-RIS games from the `translate.json` produced by `yu-cli export --format translate-json`. Use this whenever the user asks to translate or 汉化 a YU-RIS game, fill/repair a translate.json, keep 角色名统一 (character-name consistency), translate 剧情/台词 (scenario or dialogue), or validate a translation before importing it. It first asks whether to analyze/generate a per-game text profile (recommended), reuse an existing profile, or run raw; then covers character glossary rules, plot translation style, control-token preservation, and per-codec (CP932/GBK/Big5) encoding checks.
 ---
 
 # YU-RIS Translation
@@ -9,16 +9,63 @@ Translate a YU-RIS game from a single `translate.json`. The file is produced by 
 project's exporter; treat it as the **only** translation surface — do not edit game
 scripts, packs, or exported CSV files.
 
+## MUST: ask the user which mode before doing anything
+
+When this skill is invoked, do **not** export, edit, or silently assume a mode.
+First ask the user one concise question with these choices:
+
+1. **Analyze and generate a profile (recommended)** — there is no profile yet.
+   Use `yu-cli unpack` plus the export-probe loop to inspect the game, generate
+   `text-profile`, then export with full character/two-part/ruby semantics.
+2. **Use an existing profile** — the user already has a profile. Ask for its
+   path, run one export probe, and report `characters` / `marks` before
+   translating.
+3. **Raw mode** — no profile. Only body/literals/choices are exported;
+   `characters` is empty, name prefixes are not split, and two-part/ruby checks
+   are skipped. State this consequence explicitly.
+4. **Data-layer patch** — rewrite YSTB/YPF with another tool. This skill only
+   produces `translate.json` for the runtime hook; stop and tell the user it is
+   out of scope.
+
+Recommendation rules:
+
+- If the user wants character names, name consistency, two-part names, or ruby,
+  **mode 1 is required**; recommend it by default.
+- If the user only wants prose and accepts untranslated name plates, raw mode is
+  allowed — but never start raw silently.
+- Never write a profile from another game's values; use
+  `references/profile-generation.zh.md` and leave unverified fields `null` with
+  `unresolved`.
+
+Only after the user answers, continue with §0.
+
+Ask with wording equivalent to:
+
+```text
+这个游戏要用哪种翻译模式？
+A. 分析并生成 profile（推荐）：先 unpack/探针分析游戏，生成每作 profile，
+   再导出；支持角色名、二段名、ruby 语义。
+B. 复用已有 profile：你提供 profile 路径，我先探针确认 characters/marks。
+C. Raw 模式：没有 profile，只翻正文/literals/choices；不导角色表，
+   不处理名字前缀、二段名和 ruby。
+D. 数据层回写：用其它工具改 YSTB/YPF；本 skill 不负责。
+```
+
 ## 0. Input
 
 ```bash
-yu-cli export <project-root> <out-dir> --format translate-json
-# => <out-dir>/translate.json   (schema: yuris-translate-1)
+yu-cli export <project-root> <out-dir> --format translate-json \
+  --text-profile <profile.json>
+# => <out-dir>/translate.json   (schema: yuris-translate-2)
 ```
+
+Without `--text-profile` the exporter is in raw mode: `characters` is empty and
+no name/ruby semantics are emitted. Use `references/eris-profile.template.json`
+as the starting point and fill it from the game data (see §1).
 
 `translate.json` contains four arrays:
 
-- `characters`: the in-game character-name table (`display` + `name`);
+- `characters`: the in-game character-name table (`match` + `name`);
 - `choices`: option labels passed to `ES.SEL.SET` / `ES.CSEL.SET`;
 - `literals`: script string constants (buttons, menus, dialogs, messages, and
   internal IDs — see §2.5);
@@ -28,7 +75,7 @@ Every entry has a stable `key`. Translation fields are:
 
 | Entry | Fields you fill |
 |---|---|
-| `characters[i]` | `display_translation`, `name_translation` |
+| `characters[i]` | `match_translation`, `name_translation` |
 | `choices[i]` | `translation` |
 | `literals[i]` | `translation` (only display/message entries) |
 | `text[i]` | `translation` |
@@ -36,11 +83,23 @@ Every entry has a stable `key`. Translation fields are:
 If an entry is left empty, the game keeps the original text. Never edit `key`,
 `meta`, `schema`, `codec`, coordinates, or counts.
 
+**Match-string exception:** if you fill `match_translation` for a character,
+every `text` entry whose source starts with that `match` string must also be
+filled. An empty text entry keeps the original prefix, which no longer equals
+the translated match string, so `es.CHAR.NAME.SEARCH` misses. If you only want
+to translate the name plate, leave `match_translation` empty and fill only
+`name_translation`.
+
 ## 1. Inspect `meta` first
 
-Read `meta.text_codec`, `meta.text_tunnel`, and each entry's `codec` before writing
-a single character:
+Read `meta.text_codec`, `meta.text_tunnel`, `meta.text_pipeline`, and each
+entry's `codec` before writing a single character:
 
+- `meta.text_pipeline` is the per-game adapter produced by `yu-cli export
+  --text-profile`. It says which API/argument positions/recognition marks/ruby
+  markers/two-part separator this game actually uses. **If it is absent, run in
+  raw mode**: do not split names, do not rewrite ruby markers, and skip the
+  semantic checks that depend on it. Never assume ERIS defaults.
 - `cn` variant → **Simplified Chinese**, target codec usually `gbk`.
 - `tw` variant → **Traditional Chinese**, target codec usually `big5`.
 - `cp932` → original Japanese. The runtime loader can encode Chinese with
@@ -54,33 +113,101 @@ a single character:
   only carry characters already present in its table/`sjis_ext.bin`; validate
   with `--no-cp932-tunnel`.
 
+To inspect the real script data (name definitions, `es_CharName.yst`,
+`es_Text.yst`, macros) without executing it:
+
+```bash
+yu-cli unpack <project-root> --list                 # virtual paths + sizes
+yu-cli unpack <project-root> .tmp/unpacked --path ysbin --name-codec cp932
+```
+
+`unpack` merges packs/loose files exactly as the engine mounts them and writes
+`unpack-manifest.jsonl` plus `unpack-summary.json`; it never modifies the game.
+Use the extracted bytes to fill `text_pipeline`.
+
+### Generating a profile (when the export has no `meta.text_pipeline`)
+
+Do not invent values. Use the template + export probe loop:
+
+```bash
+cp references/eris-profile.template.json <out>/game-profile.json
+
+# candidate ERIS structure only; keep char_def/text_define/two_part/ruby null
+# name_api=es.CHAR.NAME, mark_api=es.CHAR.NAME.MARK.SET, match=0, name=1
+
+yu-cli export <project-root> .tmp/profile-probe --format translate-json \
+  --text-profile <out>/game-profile.json
+```
+
+Then inspect `.tmp/profile-probe/translate.json`:
+
+- `characters > 0` → `name_api` + `arg_mapping` are correct; sample
+  `match`/`name` should look sane.
+- `meta.character_marks` → the actual recognition marks; put those exact
+  values into `marks` (empty `marks` means "observe, don't assert").
+- any `match` containing `／` → set `two_part.separator` to the observed
+  character; otherwise keep it null.
+- `ruby` stays null until you find `$T(36,25..27)` in `text_define`; never
+  copy `≪／≫` from another game.
+- `characters == 0` → wrong API/args; adjust and re-probe.
+- Anything unverified goes into `unresolved`; do not guess.
+
+Full step-by-step (including the AI prompt and common failures):
+`references/text-pipeline-profile.md`.
+Chinese quick guide for humans/AI: `references/profile-generation.zh.md`.
+
 ## 2. Character names first (角色统一)
 
 Translate `characters` before `text`, then build a glossary in memory:
 
 ```text
-(variant, source name) -> canonical translated name
+(variant, source match string) -> translated match string
 ```
+
+The character definition API in the profile (`name_api`; ERIS uses
+`es.CHAR.NAME`) takes two different strings:
+
+- `match` = **match string** (arg 1): the dialogue-line prefix searched by
+  `es.CHAR.NAME.SEARCH`. It may carry brackets/honorific, or be a two-part name
+  (e.g. `？？？／叶`).
+- `name` = **name-window display string** (arg 2): what the name plate shows.
+  It never participates in line matching.
 
 Rules:
 
-1. One canonical translation per `name`. All later speaker prefixes must use it.
-2. `display` may carry brackets/honorific (`【優理】`, `優理ちゃん`). Keep the
-   bracket style; translate only the inner text. `display_translation` must keep
+1. The matching invariant: if a source line starts with `match` + a
+   recognition mark registered by the game (profile `marks` /
+   `meta.character_marks`), the translation must start with
+   `match_translation` + the same mark. Otherwise the name plate stays empty
+   and the whole prefix leaks into the body. If you fill `match_translation`,
+   fill **every** text line that starts with that match string; an empty line is
+   not safe because it keeps the old prefix.
+2. `match` may carry brackets/honorific (`【優理】`, `優理ちゃん`). Keep the
+   bracket style; translate only the inner text. `match_translation` must keep
    the same opening/closing marks.
-3. If `display == name` (common in older works), `display_translation` and
+3. `name` only controls the name plate. Translate it as an independent display
+   string; do not use it for line prefixes. If `name` is empty (name plate uses a
+   CG or a variable), leave `name_translation` empty — never write a CG filename
+   or asset path.
+4. If `match == name` (common in older works), `match_translation` and
    `name_translation` should be the same string unless the user asks otherwise.
-4. Do not translate names phonetically differently in different lines. If a
+5. Two-part names: `match` has a separator (e.g. `？？？／叶`) with
+   `name = 表示名` (`？？？`). Keep the `／` and both segments in
+   `match_translation`; `name_translation` is the left segment shown on the
+   plate. Do not drop the right segment from the match string or from text
+   prefixes — that is the whole purpose of the two-part form.
+6. Do not translate names phonetically differently in different lines. If a
    character is missing from `characters`, create a sidecar glossary note
    (`glossary.md` next to `translate.json`) and reuse that spelling everywhere.
-5. `cn` and `tw` are separate variants: use Simplified for `cn`, Traditional for
+7. `cn` and `tw` are separate variants: use Simplified for `cn`, Traditional for
    `tw`; never copy one variant's names into the other.
-6. Preserve honorific information when it matters to the relationship
+8. Preserve honorific information when it matters to the relationship
    (`さん`/`ちゃん`/`先輩` → natural Chinese such as 小姐/先生/前辈/小…, or keep the
    Japanese suffix if the project's style guide says so). Be consistent per
    character, not per line.
-7. The glossary is the source of truth for speaker prefixes:
+9. The glossary is the source of truth for speaker prefixes:
    `【Big Sister】「…」` → `【大姐姐】「…」` (cn) / `【大姊姊】「…」` (tw).
+   Use the `match_translation` side of the pair here, not `name_translation`.
 
 ## 2.5 UI literals and choices (按钮/菜单/选项)
 
@@ -129,7 +256,21 @@ Translate `choices` first where they occur, then `text` entries line by line:
   consistent with the character glossary when a name appears.
 - Keep speaker prefixes and quotation marks exactly as in the source:
   `【…】`, `「…」`, `『…』`, `（…）`, `“…”`. Translate the words inside; keep the
-  marks and the prefix name from the glossary.
+  marks. The prefix name must be the glossary's `match_translation` (the match
+  string), never the `name_translation` used for the name plate.
+- Two-part prefixes: `？？？／叶「…」` keeps `／叶` in the translated prefix; do
+  not collapse it to `？？？「…」`.
+- Ruby: keep the source notation `≪表記／読み≫` intact. Translate the base
+  `表記` and the reading `読み` inside the markers, keep both marker characters
+  and the `／` separator, and never drop or rewrite the markers to `《》`,
+  `«»`, etc. The engine's `es.TX.RUBY.CHK` silently treats unmatched markers as
+  normal text, so a flattened ruby loses the reading without an error. The
+  reading is plain text: the engine does not require kana, so Chinese, pinyin,
+  or romaji readings are allowed. Keep readings short — the renderer assumes
+  each ruby character uses the configured ruby width, so long or half-width
+  readings can look spaced out or overlap. Chinese readings use the CP932
+  tunnel; pinyin is directly encodable. If the user explicitly wants ruby
+  removed, flatten it and record that decision.
 - Preserve control tokens verbatim: `\n`, `\r`, `\t`, `\\xNN`-style escapes,
   `%s`/`%d`/`%02d`-style format specifiers, and `$VARIABLE` references. Count
   them; do not translate, add, or drop them.
@@ -177,7 +318,17 @@ Options:
 --no-cp932-tunnel             require direct CP932 encoding (data-layer patch)
 --strict                      treat empty translations as errors (default: warning)
 --max-ratio 2.0               length-ratio warning threshold
+--mark 「                     repeatable; override recognition marks
+--ruby-open ≪ --ruby-mid ／ --ruby-close ≫   override profile ruby markers
+--two-part-separator ／       override the profile two-part separator
 ```
+
+Recognition marks, ruby markers, and the two-part separator come from
+`meta.text_pipeline` (written by `yu-cli export --text-profile`), falling back
+to `meta.character_marks` for marks. There are **no built-in default
+markers**: if the profile is absent, those semantic checks are skipped and the
+validator warns. CLI flags are explicit overrides for a profile that is missing
+or wrong—fix the profile first when possible.
 
 Fix every **ERROR**. Warnings are decisions you must explain:
 
@@ -204,7 +355,14 @@ codec: gbk (cn) / big5 (tw) / cp949 (ko) / cp1252 (es/western) / cp932 (runtime 
 
 - Editing `key`, `meta`, `codec`, or coordinates → breaks the importer/hook.
 - Translating `【】`/`「」` marks or dropping them → speaker/name parsing breaks.
-- Using two different Chinese names for the same `name` → breaks 角色统一.
+- Using two different Chinese names for the same `match` match string → breaks
+  the line-prefix match (`es.CHAR.NAME.SEARCH`), not just consistency.
+- Collapsing a two-part name prefix (e.g. `？？？／叶`) to the left segment → the name plate
+  stays empty and the prefix leaks into the body.
+- Using `name_translation` (name-window display) as the line prefix instead of
+  `match_translation` (match string) → same failure.
+- Dropping or rewriting ruby markers (`≪…／…≫` → plain text/`《》`) → the reading
+  disappears silently; `es.TX.RUBY.CHK` only recognizes the configured markers.
 - Mixing Simplified into `tw` or Traditional into `cn`.
 - Mixing half-width ASCII into a full-width UI label (breaks fixed-cell centering).
 - Translating internal IDs (`■SAVE`, `■Page01`, layer/asset names) instead of
@@ -220,5 +378,12 @@ codec: gbk (cn) / big5 (tw) / cp949 (ko) / cp1252 (es/western) / cp932 (runtime 
 - `references/schema.md` — full `translate.json` field and key specification.
 - `references/style-guide.md` — worked examples for names, speakers, control
   tokens, and codec pitfalls.
+- `references/text-pipeline-profile.md` — per-game `text_pipeline` profile:
+  fields, static generation rules, graceful degradation.
+- `references/profile-generation.zh.md` — 中文版 profile 生成/模板改造步骤
+  （含 AI 提示词与常见失败）。
+- `references/eris-profile.template.json` — blank ERIS profile template.
+- `references/eris-profile.example.json` — filled ERIS example (not
+  authoritative; verify against the game data).
 - `scripts/validate_translate.py` — structural + glossary + codec validator
   (Python 3, stdlib only).

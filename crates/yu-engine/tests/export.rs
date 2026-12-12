@@ -29,9 +29,32 @@ fn sample(name: &str) -> Option<PathBuf> {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("yuris-export-test-{}-{name}", std::process::id()));
+    // `std::env::temp_dir()` 在 Windows 走 GetTempPath2,不认调用方设的
+    // TEMP/TMP(本机返回不可写的 E:\Temp)。测试产物必须落在 AGENTS.md
+    // 指定的工作区 tmp 下。
+    let base = std::env::var_os("TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("yuris-export-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+fn eris_profile() -> export::TextProfile {
+    export::TextProfile {
+        adapter: Some("eris".into()),
+        codec: None,
+        script_codec: None,
+        char_def: Some("script/UserDefine/キャラ名定義.txt".into()),
+        text_define: None,
+        name_api: Some("es.CHAR.NAME".into()),
+        mark_api: Some("es.CHAR.NAME.MARK.SET".into()),
+        match_arg: Some(0),
+        name_arg: Some(1),
+        marks: Vec::new(),
+        ruby: None,
+        two_part_separator: None,
+    }
 }
 
 fn export(root: &Path, name: &str) -> (PathBuf, export::ExportReport) {
@@ -44,6 +67,7 @@ fn export(root: &Path, name: &str) -> (PathBuf, export::ExportReport) {
         format: ExportFormat::Csv,
         runtime_characters: false,
         runtime_ticks: 600,
+        text_profile: Some(eris_profile()),
     };
     let report = export::export_project(&project, &out, &options).expect("export_project");
     (out, report)
@@ -115,6 +139,7 @@ fn translate_json_contains_only_translation_arrays() {
         format: ExportFormat::TranslateJson,
         runtime_characters: false,
         runtime_ticks: 600,
+        text_profile: Some(eris_profile()),
     };
     let report = export::export_project(&project, &out, &options).expect("export_project");
     assert!(
@@ -133,9 +158,16 @@ fn translate_json_contains_only_translation_arrays() {
     let value = yu_engine::json::parse(&text).expect("translate.json 解析");
     assert_eq!(
         value.get("schema").and_then(|v| v.as_str()),
-        Some("yuris-translate-1")
+        Some("yuris-translate-2")
     );
     let characters = value.get("characters").and_then(|v| v.as_array()).unwrap();
+    let meta = value.get("meta").and_then(|v| v.as_object()).unwrap();
+    assert!(
+        meta.get("character_marks")
+            .and_then(|v| v.as_array())
+            .is_some(),
+        "translate.json meta 必须带 es.CHAR.NAME.MARK.SET 注册的识别符号"
+    );
     let choices = value.get("choices").and_then(|v| v.as_array()).unwrap();
     let literals = value
         .get("literals")
@@ -157,8 +189,13 @@ fn translate_json_contains_only_translation_arrays() {
         characters.iter().all(|item| {
             item.get("script_id").and_then(|v| v.as_u64()).is_some()
                 && item.get("pc").and_then(|v| v.as_u64()).is_some()
+                && item.get("match").and_then(|v| v.as_str()).is_some()
+                && item.get("name").and_then(|v| v.as_str()).is_some()
+                && item.get("match_translation").and_then(|v| v.as_str()) == Some("")
+                && item.get("name_translation").and_then(|v| v.as_str()) == Some("")
+                && item.get("display").is_none()
         }),
-        "角色条目必须带运行期 script_id/pc"
+        "角色条目必须是 v2 match/name 字段并带 script_id/pc"
     );
     assert_eq!(body.len(), report.text_units as usize);
     assert_eq!(body.len(), 464);

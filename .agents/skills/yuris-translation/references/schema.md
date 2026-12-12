@@ -1,10 +1,15 @@
-# translate.json schema (yuris-translate-1)
+# translate.json schema (yuris-translate-2)
 
 Produced by:
 
 ```bash
-yu-cli export <project-root> <out-dir> --format translate-json
+yu-cli export <project-root> <out-dir> --format translate-json \
+  --text-profile <profile.json>
 ```
+
+Without `--text-profile` the exporter is in raw mode: `characters` is empty and
+no name/ruby semantics are emitted. The profile only affects export/validation,
+never runtime execution.
 
 UTF-8, no BOM, one JSON object. `characters`, `choices`, `literals`, and `text`
 are present in the JSON; CSV tables and human-readable copies are not produced in
@@ -14,7 +19,7 @@ this mode.
 
 ```json
 {
-  "schema": "yuris-translate-1",
+  "schema": "yuris-translate-2",
   "meta": { ... },
   "characters": [ ... ],
   "choices": [ ... ],
@@ -32,9 +37,15 @@ this mode.
 | `text_codec_source` | `auto` / `cli` / `default` |
 | `text_tunnel` | `true` = `sjis_ext.bin` was loaded and used to decode extended characters |
 | `script_key`, `script_key_source` | YSTB XOR key and how it was resolved |
+| `character_marks` | recognition marks observed from the profile's `mark_api`, per variant (empty in raw mode) |
+| `text_pipeline` | the profile used for this export: adapter, char/text definition paths, API labels, argument mapping, marks, ruby markers, two-part separator (absent in raw mode) |
 | `counts` | `characters`, `choices`, `literals`, `word_units`, `scenario_units`, `text` (= word + scenario) |
 
 `counts` must match array lengths; the validator checks it.
+
+Legacy `yuris-translate-1` files are still loadable: their `display` /
+`display_translation` fields were the arg0 match string. New exports always use
+`yuris-translate-2` with `match` / `match_translation`.
 
 ## `characters[]`
 
@@ -46,12 +57,12 @@ One entry per character definition, in game-definition order.
   "variant": "base",
   "table": "data\\script\\userdefine\\キャラ名定義.txt",
   "index": 0,
-  "display": "【優理】",
+  "match": "【優理】",
   "name": "優理",
   "script_id": 77,
   "pc": 3,
   "codec": "cp932",
-  "display_translation": "",
+  "match_translation": "",
   "name_translation": ""
 }
 ```
@@ -62,15 +73,31 @@ One entry per character definition, in game-definition order.
 | `variant` | `base` / `cn` / `tw` (language build) | no |
 | `table` | source script path of the definition table | no |
 | `index` | 0-based definition order within `table` | no |
-| `display` | name as shown, usually with brackets/honorific | no |
-| `name` | raw name key used by the engine | no |
+| `match` | **match string** (official `es.CHAR.NAME` arg 1): the dialogue-line prefix before the recognition mark, usually with brackets/honorific; may be a two-part name (e.g. `？？？／叶`) | no |
+| `name` | **name-window display string** (arg 2): what the name plate shows; may be empty when the plate uses a CG or a variable | no |
 | `script_id`, `pc` | runtime call site of `es.CHAR.NAME` (used to replace the two string args) | no |
 | `codec` | codec of this definition script | no |
-| `display_translation` | translated display name, keep bracket marks | **yes** |
-| `name_translation` | translated raw name | **yes** |
+| `match_translation` | translated **match string**; must keep bracket marks and stay identical to the translated prefix used in every `text` line | **yes** |
+| `name_translation` | translated **name-window display string**; only affects the name plate, never line matching | **yes** |
 
-If `display` starts/ends with a mark pair (`【】`, `「」`, `『』`, `（ ）`, `()`,
-`“”`), `display_translation` must keep the same pair.
+If `match` starts/ends with a mark pair (`【】`, `「」`, `『』`, `（ ）`, `()`,
+`“”`), `match_translation` must keep the same pair.
+
+Two-part names: when `match` has a separator (e.g. `？？？／叶`) and
+`name` is the left segment (`？？？`), keep the `／` and both segments in
+`match_translation` (`？？？／叶`), and translate `name_translation` as the
+left segment shown on the name plate. Dropping the right segment from
+`match_translation` or from the text prefix makes `es.CHAR.NAME.SEARCH` miss:
+the name plate stays empty and the whole prefix leaks into the body.
+
+If `name` is empty (CG/variable name plate), leave `name_translation` empty.
+Never write a CG filename or asset path into it.
+
+Filling `match_translation` is a commitment: every `text` entry whose source
+starts with that `match` string must also be filled. Leaving a text entry empty
+keeps the original prefix, which no longer equals the translated match string;
+the validator reports it as an error. If you only want to translate the name
+plate, leave `match_translation` empty.
 
 ## `choices[]`
 

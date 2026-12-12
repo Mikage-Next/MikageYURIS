@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a YU-RIS `translate.json` (schema yuris-translate-1).
+"""Validate a YU-RIS `translate.json` (schema yuris-translate-2; v1 accepted).
 
 Checks structure, unique keys, counts, character-glossary consistency, speaker
 prefixes, control-token preservation, line boundaries, length ratios, whether
@@ -28,9 +28,16 @@ import re
 import sys
 from pathlib import Path
 
-SCHEMA = "yuris-translate-1"
+SCHEMAS = {"yuris-translate-1", "yuris-translate-2"}
 CONTROL_RE = re.compile(r"(?:\\[A-Za-z0-9]|%[-+ 0#]*[0-9]*(?:\.[0-9]+)?[sdifxX]|\$[A-Za-z_][A-Za-z0-9_]*)")
 SPEAKER_RE = re.compile(r"^【([^】]*)】")
+# No hard-coded semantic defaults: marks/ruby/two-part come from
+# meta.text_pipeline (written from a profile) or CLI overrides.
+RUBY_OPEN = ""
+RUBY_MID = ""
+RUBY_CLOSE = ""
+TWO_PART_SEPARATOR = ""
+CLI_MARKS: list[str] = []
 BRACKET_PAIRS = [
     ("【", "】"),
     ("「", "」"),
@@ -88,62 +95,134 @@ def bracket_pair(text: str):
     return None
 
 
-def target_name(character: dict) -> str | None:
-    """Canonical translated name: display inner if bracketed, else name_translation."""
-    display = character.get("display") or ""
-    display_translation = (character.get("display_translation") or "").strip()
-    name_translation = (character.get("name_translation") or "").strip()
-    pair = bracket_pair(display)
-    if pair and display_translation:
-        opening, closing = pair
-        if display_translation.startswith(opening) and display_translation.endswith(closing):
-            inner = display_translation[len(opening) : -len(closing)].strip()
-            if inner:
-                return inner
-    return name_translation or display_translation or None
+def split_two_part(display: str):
+    """Return (left, right) for a two-part name (e.g. `？？？／叶`), else None."""
+    if not TWO_PART_SEPARATOR or TWO_PART_SEPARATOR not in display:
+        return None
+    left, right = display.rsplit(TWO_PART_SEPARATOR, 1)
+    if left and right:
+        return left, right
+    return None
 
 
 def build_glossary(characters: list[dict], report: Report):
-    by_variant: dict[str, dict[str, str]] = {}
-    global_map: dict[str, str] = {}
+    """Build prefix maps from the official `es.CHAR.NAME` semantics.
+
+    `match` is the match string searched in dialogue prefixes; `name` is only
+    what the name window shows. Only `match` participates in prefix checks.
+    """
+    match_variants: dict[str, dict[str, str]] = {}
+    match_any: dict[str, str] = {}
+    bracket_variants: dict[str, dict[str, str]] = {}
+    bracket_any: dict[str, str] = {}
+    name_variants: dict[str, dict[str, set[str]]] = {}
+    name_any: dict[str, set[str]] = {}
     for character in characters:
-        name = (character.get("name") or "").strip()
-        display = character.get("display") or ""
         variant = character.get("variant") or ""
-        target = target_name(character)
-        if target:
-            if name:
-                by_variant.setdefault(variant, {})[name] = target
-                global_map.setdefault(name, target)
-            pair = bracket_pair(display)
-            if pair:
-                inner = display[len(pair[0]) : -len(pair[1])].strip()
-                if inner:
-                    global_map.setdefault(inner, target)
-                    by_variant.setdefault(variant, {}).setdefault(inner, target)
-        if not name and not display:
-            report.error(f"character {character.get('key')}: empty display and name")
-        if not (character.get("name_translation") or "").strip():
-            report.warning(f"character {character.get('key')}: empty name_translation")
-        if display and not (character.get("display_translation") or "").strip():
-            report.warning(f"character {character.get('key')}: empty display_translation")
-    return by_variant, global_map
+        match = character.get("match") or ""
+        match_translation_raw = character.get("match_translation") or ""
+        match_translation = match_translation_raw.strip()
+        name = (character.get("name") or "").strip()
+        name_translation = (character.get("name_translation") or "").strip()
+        if match:
+            # The loader leaves `es.CHAR.NAME` arg0 unchanged when
+            # match_translation is empty, so the line prefix must stay the
+            # source match string in that case. Always register the mapping.
+            # Keep intentional leading/trailing spaces: the loader preserves
+            # them, so stripping here would hide a real mismatch.
+            target_match = match_translation_raw if match_translation else match
+            match_variants.setdefault(variant, {})[match] = target_match
+            match_any.setdefault(match, target_match)
+            pair = bracket_pair(match)
+            if pair and target_match.startswith(pair[0]) and target_match.endswith(pair[1]):
+                inner_source = match[len(pair[0]) : -len(pair[1])].strip()
+                inner_target = target_match[len(pair[0]) : -len(pair[1])].strip()
+                if inner_source and inner_target:
+                    bracket_variants.setdefault(variant, {}).setdefault(inner_source, inner_target)
+                    bracket_any.setdefault(inner_source, inner_target)
+        if name and name_translation:
+            name_variants.setdefault(variant, {}).setdefault(name, set()).add(name_translation)
+            name_any.setdefault(name, set()).add(name_translation)
+
+    def sorted_pairs(mapping: dict[str, dict[str, str]]):
+        return {
+            variant: sorted(pairs.items(), key=lambda item: len(item[0]), reverse=True)
+            for variant, pairs in mapping.items()
+        }
+
+    return {
+        "match_variants": sorted_pairs(match_variants),
+        "match_any": sorted(match_any.items(), key=lambda item: len(item[0]), reverse=True),
+        "bracket_variants": bracket_variants,
+        "bracket_any": bracket_any,
+        "name_variants": name_variants,
+        "name_any": name_any,
+    }
 
 
 def check_character(character: dict, report: Report) -> None:
     key = character.get("key", "<no key>")
-    for field in ("display_translation", "name_translation"):
+    match = character.get("match") or ""
+    name = (character.get("name") or "").strip()
+    values = {}
+    for field in ("match_translation", "name_translation"):
         value = character.get(field)
         if not isinstance(value, str):
             report.error(f"character {key}: missing/invalid {field}")
-            continue
-        display = character.get("display") or ""
-        if field == "display_translation" and value:
-            pair = bracket_pair(display)
-            if pair and not (value.startswith(pair[0]) and value.endswith(pair[1])):
+            values[field] = ""
+        else:
+            values[field] = value
+    match_translation_raw = values["match_translation"]
+    name_translation_raw = values["name_translation"]
+    match_translation = match_translation_raw.strip()
+    name_translation = name_translation_raw.strip()
+
+    if not match and not name:
+        report.error(f"character {key}: empty match and name")
+    if match and not match_translation:
+        report.warning(f"character {key}: empty match_translation")
+    if name and not name_translation:
+        report.warning(f"character {key}: empty name_translation")
+    if not name and name_translation:
+        report.warning(
+            f"character {key}: name is empty (CG/variable name plate) but "
+            "name_translation is set; it must stay empty"
+        )
+
+    if match_translation_raw:
+        pair = bracket_pair(match)
+        if pair and not (
+            match_translation_raw.startswith(pair[0])
+            and match_translation_raw.endswith(pair[1])
+        ):
+            report.error(
+                f"character {key}: match_translation must keep {pair[0]}…{pair[1]}"
+            )
+        two = split_two_part(match)
+        if two:
+            if TWO_PART_SEPARATOR not in match_translation_raw:
                 report.error(
-                    f"character {key}: display_translation must keep {pair[0]}…{pair[1]}"
+                    f"character {key}: two-part match string {match!r} must keep "
+                    f"{TWO_PART_SEPARATOR!r} in match_translation"
                 )
+            elif name == two[0] and name_translation_raw:
+                left = match_translation_raw.rsplit(TWO_PART_SEPARATOR, 1)[0]
+                if left != name_translation_raw:
+                    report.warning(
+                        f"character {key}: name_translation {name_translation_raw!r} "
+                        f"does not match the left segment {left!r}"
+                    )
+    if (
+        match
+        and match == name
+        and match_translation_raw
+        and name_translation_raw
+        and match_translation_raw != name_translation_raw
+    ):
+        report.warning(
+            f"character {key}: match == name but match_translation and "
+            "name_translation differ"
+        )
 
 
 def control_tokens(text: str) -> collections.Counter:
@@ -197,10 +276,133 @@ def check_ui_width(source: str, translation: str, key: str, report: Report) -> N
         )
 
 
+def ruby_spans(text: str) -> list[str]:
+    if not (RUBY_OPEN and RUBY_CLOSE):
+        return []
+    pattern = re.compile(re.escape(RUBY_OPEN) + "(.*?)" + re.escape(RUBY_CLOSE))
+    return pattern.findall(text)
+
+
+def check_ruby(source: str, translation: str, key: str, report: Report) -> None:
+    """The engine's es.TX.RUBY.CHK silently ignores unmatched markers."""
+    source_spans = ruby_spans(source)
+    target_spans = ruby_spans(translation)
+    if not source_spans and not target_spans:
+        return
+    if len(source_spans) != len(target_spans):
+        report.error(
+            f"text {key}: ruby span count differs "
+            f"(source={len(source_spans)}, translation={len(target_spans)})"
+        )
+    for index, (source_span, target) in enumerate(
+        zip(source_spans, target_spans), 1
+    ):
+        if RUBY_MID and RUBY_MID in source_span and RUBY_MID not in target:
+            report.error(
+                f"text {key}: ruby span {index} lost the {RUBY_MID!r} separator"
+            )
+            continue
+        if RUBY_MID and RUBY_MID in target:
+            base, reading = target.rsplit(RUBY_MID, 1)
+            if not base.strip() or not reading.strip():
+                report.warning(
+                    f"text {key}: ruby span {index} has an empty base or reading"
+                )
+    source_open = source.count(RUBY_OPEN)
+    target_open = translation.count(RUBY_OPEN)
+    source_close = source.count(RUBY_CLOSE)
+    target_close = translation.count(RUBY_CLOSE)
+    if (source_open, source_close) != (target_open, target_close):
+        report.error(
+            f"text {key}: ruby marker count differs "
+            f"({RUBY_OPEN} {source_open}->{target_open}, "
+            f"{RUBY_CLOSE} {source_close}->{target_close})"
+        )
+
+
+def match_speaker_prefix(source: str, variant: str, glossary: dict):
+    """Longest character `match` + registered recognition mark at line start."""
+    pairs = list(glossary["match_variants"].get(variant, []))
+    pairs.extend(glossary["match_any"])
+    marks = glossary.get("recognition_marks", set())
+    seen = set()
+    for source_prefix, target_prefix in pairs:
+        if source_prefix in seen:
+            continue
+        seen.add(source_prefix)
+        if not source.startswith(source_prefix):
+            continue
+        position = len(source_prefix)
+        for mark in marks:
+            if mark and source.startswith(mark, position):
+                return source_prefix, target_prefix, mark
+    return None
+
+
+def unmatched_name_prefix(source: str, variant: str, glossary: dict):
+    """A registered name-window string + mark, without its match string."""
+    names = set(glossary["name_variants"].get(variant, {})) | set(glossary["name_any"])
+    marks = glossary.get("recognition_marks", set())
+    for name in sorted(names, key=len, reverse=True):
+        if not name or not source.startswith(name):
+            continue
+        position = len(name)
+        for mark in marks:
+            if mark and source.startswith(mark, position):
+                return name, mark
+    return None
+
+
+def check_speaker_prefix(entry: dict, glossary: dict, report: Report) -> None:
+    source = entry.get("text") or ""
+    translation = entry.get("translation") or ""
+    variant = entry.get("variant") or ""
+    key = entry.get("key", "<no key>")
+    matched = match_speaker_prefix(source, variant, glossary)
+    if matched is not None:
+        source_prefix, target_prefix, mark = matched
+        expected = target_prefix + mark
+        if not translation.startswith(expected):
+            report.error(
+                f"text {key}: speaker prefix {source_prefix + mark!r} must "
+                f"translate to {expected!r} to keep es.CHAR.NAME matching"
+            )
+        return
+
+    fallback = unmatched_name_prefix(source, variant, glossary)
+    if fallback is not None:
+        name, mark = fallback
+        report.warning(
+            f"text {key}: prefix {name + mark!r} matches only a name-window "
+            "string; no es.CHAR.NAME match string covers it (name plate will be empty)"
+        )
+        return
+
+    speaker = SPEAKER_RE.match(source)
+    if not speaker:
+        return
+    target_speaker = SPEAKER_RE.match(translation)
+    if not target_speaker:
+        report.error(f"text {key}: speaker prefix 【…】 was dropped")
+        return
+    source_name = speaker.group(1).strip()
+    target_name_value = target_speaker.group(1).strip()
+    expected = glossary["bracket_variants"].get(variant, {}).get(source_name)
+    if expected is None:
+        expected = glossary["bracket_any"].get(source_name)
+    if expected is None:
+        report.warning(
+            f"text {key}: speaker {source_name!r} is not in the character glossary"
+        )
+    elif target_name_value != expected:
+        report.error(
+            f"text {key}: speaker {target_name_value!r} != glossary {expected!r}"
+        )
+
+
 def check_text(
     entry: dict,
-    glossary_by_variant: dict[str, dict[str, str]],
-    glossary_any: dict[str, str],
+    glossary: dict,
     codec_override: str | None,
     allow_unencodable: bool,
     cp932_tunnel: bool,
@@ -219,6 +421,21 @@ def check_text(
         return
 
     if not translation.strip():
+        # An empty text entry keeps the original line. If the character's
+        # match_translation changes the prefix, the original line no longer
+        # matches es.CHAR.NAME.SEARCH -> the name plate breaks. This includes
+        # lines the translator chose not to translate.
+        matched = match_speaker_prefix(source, entry.get("variant") or "", glossary)
+        if matched is not None:
+            source_prefix, target_prefix, mark = matched
+            if target_prefix != source_prefix:
+                source_full = source_prefix + mark
+                target_full = target_prefix + mark
+                report.error(
+                    f"text {key}: match_translation changes {source_full!r} to "
+                    f"{target_full!r}, but this line is untranslated; fill it "
+                    "so the prefix matches (or leave match_translation empty)"
+                )
         report.warning(f"text {key}: empty translation (original kept)")
         return
 
@@ -245,26 +462,8 @@ def check_text(
         if stripped.startswith(("#", "\\")):
             report.error(f"text {key}: bare scenario text starts with # or backslash")
 
-    speaker = SPEAKER_RE.match(source)
-    if speaker:
-        target_speaker = SPEAKER_RE.match(translation)
-        if not target_speaker:
-            report.error(f"text {key}: speaker prefix 【…】 was dropped")
-        else:
-            variant = entry.get("variant") or ""
-            source_name = speaker.group(1).strip()
-            target_name_value = target_speaker.group(1).strip()
-            expected = glossary_by_variant.get(variant, {}).get(source_name)
-            if expected is None:
-                expected = glossary_any.get(source_name)
-            if expected is None:
-                report.warning(
-                    f"text {key}: speaker {source_name!r} is not in the character glossary"
-                )
-            elif target_name_value != expected:
-                report.error(
-                    f"text {key}: speaker {target_name_value!r} != glossary {expected!r}"
-                )
+    check_speaker_prefix(entry, glossary, report)
+    check_ruby(source, translation, key, report)
 
     codec = entry.get("codec") or "cp932"
     if codec_override is not None:
@@ -291,6 +490,7 @@ def check_text(
 
 
 def main() -> int:
+    global RUBY_OPEN, RUBY_MID, RUBY_CLOSE, TWO_PART_SEPARATOR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="translate.json")
     parser.add_argument(
@@ -320,6 +520,34 @@ def main() -> int:
         default=2.0,
         help="length-ratio warning threshold (default 2.0)",
     )
+    parser.add_argument(
+        "--mark",
+        action="append",
+        default=[],
+        help="recognition mark appended to a character match string "
+        "(e.g. 「); repeatable. Overrides profile/meta marks",
+    )
+    parser.add_argument(
+        "--ruby-open",
+        default=None,
+        help="ruby opening marker (default: meta.text_pipeline.ruby.open)",
+    )
+    parser.add_argument(
+        "--ruby-mid",
+        default=None,
+        help="ruby middle separator (default: meta.text_pipeline.ruby.mid)",
+    )
+    parser.add_argument(
+        "--ruby-close",
+        default=None,
+        help="ruby closing marker (default: meta.text_pipeline.ruby.close)",
+    )
+    parser.add_argument(
+        "--two-part-separator",
+        default=None,
+        help="separator in two-part match strings "
+        "(default: meta.text_pipeline.two_part_separator)",
+    )
     parser.add_argument("--max-report", type=int, default=100)
     args = parser.parse_args()
 
@@ -330,8 +558,9 @@ def main() -> int:
         print(f"ERROR cannot read {args.path}: {error}")
         return 1
 
-    if document.get("schema") != SCHEMA:
-        report.error(f"schema must be {SCHEMA!r}, got {document.get('schema')!r}")
+    schema = document.get("schema")
+    if schema not in SCHEMAS:
+        report.error(f"schema must be one of {sorted(SCHEMAS)!r}, got {schema!r}")
     characters = document.get("characters")
     text = document.get("text")
     choices = document.get("choices", [])
@@ -340,6 +569,11 @@ def main() -> int:
     if not isinstance(characters, list):
         report.error("characters must be an array")
         characters = []
+    # Normalize the legacy v1 field names into the v2 `match` vocabulary.
+    if schema == "yuris-translate-1":
+        for character in characters:
+            character["match"] = character.get("display", "")
+            character["match_translation"] = character.get("display_translation", "")
     if not isinstance(text, list):
         report.error("text must be an array")
         text = []
@@ -352,6 +586,54 @@ def main() -> int:
     if not isinstance(meta, dict):
         report.error("meta must be an object")
         meta = {}
+
+    # Every name/ruby/two-part convention is game-specific. Read it from the
+    # exported profile (`meta.text_pipeline`); CLI flags are explicit overrides.
+    # With no profile and no overrides, semantic checks are skipped instead of
+    # guessing ERIS defaults.
+    pipeline = meta.get("text_pipeline")
+    if not isinstance(pipeline, dict):
+        pipeline = {}
+    ruby = pipeline.get("ruby")
+    if not isinstance(ruby, dict):
+        ruby = {}
+    ruby_open = args.ruby_open if args.ruby_open is not None else ruby.get("open") or ""
+    ruby_mid = args.ruby_mid if args.ruby_mid is not None else ruby.get("mid") or ""
+    ruby_close = args.ruby_close if args.ruby_close is not None else ruby.get("close") or ""
+    two_part = (
+        args.two_part_separator
+        if args.two_part_separator is not None
+        else pipeline.get("two_part_separator") or ""
+    )
+    RUBY_OPEN = ruby_open
+    RUBY_MID = ruby_mid
+    RUBY_CLOSE = ruby_close
+    TWO_PART_SEPARATOR = two_part
+    CLI_MARKS[:] = [mark for mark in args.mark if mark]
+
+    registered_marks: set[str] = set()
+    if CLI_MARKS:
+        registered_marks.update(CLI_MARKS)
+    else:
+        raw_profile_marks = pipeline.get("marks")
+        if isinstance(raw_profile_marks, list):
+            registered_marks.update(
+                mark for mark in raw_profile_marks if isinstance(mark, str) and mark
+            )
+        raw_marks = meta.get("character_marks")
+        if not registered_marks and isinstance(raw_marks, list):
+            registered_marks.update(
+                item.get("mark")
+                for item in raw_marks
+                if isinstance(item, dict)
+                and isinstance(item.get("mark"), str)
+                and item.get("mark")
+            )
+    if not registered_marks:
+        report.warning(
+            "no text_pipeline.marks / character_marks / --mark: "
+            "speaker-prefix checks are skipped"
+        )
 
     counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
     if counts:
@@ -397,7 +679,7 @@ def main() -> int:
         if codec_override is not None:
             codec = None if codec_override == "none" else codec_override
         if codec in CODECS:
-            for field in ("display_translation", "name_translation"):
+            for field in ("match_translation", "name_translation"):
                 value = character.get(field)
                 if isinstance(value, str) and value.strip():
                     check_encoding(
@@ -409,7 +691,8 @@ def main() -> int:
                         not args.no_cp932_tunnel,
                         tunnel_chars,
                     )
-    glossary_by_variant, glossary_any = build_glossary(characters, report)
+    glossary = build_glossary(characters, report)
+    glossary["recognition_marks"] = registered_marks
 
     for entry in choices:
         key = entry.get("key", "<no key>")
@@ -484,8 +767,7 @@ def main() -> int:
             report.error(f"text {entry.get('key')}: empty translation (--strict)")
         check_text(
             entry,
-            glossary_by_variant,
-            glossary_any,
+            glossary,
             codec_override,
             args.allow_unencodable,
             not args.no_cp932_tunnel,

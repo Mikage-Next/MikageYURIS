@@ -19914,3 +19914,116 @@ tools/android/build.sh arm64-v8a(含上述日志)
 
 - 真机(vivo)重装后重新导入字体,`/data/user/0/org.yuris.kernel/files/fonts/`
   下出现副本;内核日志 `font_file=` 指向该副本,不再依赖存储授权/ROM provider。
+
+## 成果 TRANSLATE-ISSUE11 (2026-12-11) · 角色表匹配串/名签分离、二段名与 ruby 保真
+
+### 证据
+
+- 官方 `es_CharName.yst`: `\CHAR.NAME(スクリプト上の文字, 名前ウィンドウに
+  表示される文字, 名前画像, ...)`;`es.CHAR.NAME.SEARCH` 用 arg0+识别符号做
+  行首前缀匹配,`es.TX.CHARNAME.CHK` 按 arg0 长度切正文,名签显示 arg1。
+- euphoria HD 导出 150 条角色,其中 26 条为 `表示名／真名` 二段匹配串
+  (`？？？／恵輔` 等);正文 ruby `≪表記／読み≫` 332 行。
+
+### 改动
+
+- `yu-engine::export`: 角色参数按窗口位置抽取(arg0=match, arg1=name,
+  arg2=CG),空串保留位置,不再把 CG/变量后的字面量前移;`translate.json`
+  升级 `yuris-translate-2`,字段 `match`/`match_translation` 与
+  `name`/`name_translation`;`meta.character_marks` 导出
+  `es.CHAR.NAME.MARK.SET` 实际注册的识别符号。
+- `yu-engine::translation`: 同时接受 v1(`display`=arg0)与 v2;匹配串不再
+  trim;空串仅按 trim 视图判空。
+- 翻译 skill: 明确 `match` 是正文前缀、`name` 只画名签;二段名保留 `／`;
+  ruby 标记/分隔符必须保留;读音可翻成中文/拼音/罗马字(引擎不要求假名);
+  填了 `match_translation` 后所有同前缀正文条目必须同时填。
+- validator: 二段名 `／`、正文前缀、ruby 段数/分隔符/标记数、未翻译行在
+  `match_translation` 变更时直接报错;v1/v2 schema 均接受;识别符号读
+  `meta.character_marks`,ruby/二段分隔符可用 CLI 覆盖。
+- Android: 翻译导入接受 `yuris-translate-2`。
+
+### 验证
+
+```text
+cargo test -p yu-engine
+  → 全部通过(含 translation::tests 与 export 集成 3 项)
+cargo build --workspace --all-targets
+  → Finished dev profile
+python .agents/skills/yuris-translation/scripts/validate_translate.py \
+  .tmp/issue11-partial.json
+  → errors=0(仅有空翻译 warning)
+```
+
+- wgpu 桌面实机(euphoria HD):`？？？／惠辅「呜……」` 匹配成功,名签 `？？？`,
+  正文只显示 `「呜……」`;`≪瞠目／どうもく≫`、`≪叶／かなえ≫`、
+  `≪帆刈／ほかり≫`、`≪恵輔／けいすけ≫` 均以小字读音显示在基准文字上方。
+
+## 成果 TRANSLATE-PROFILE (2026-12-12) · text_pipeline 去硬编码 + yu-cli unpack
+
+### 缘由
+
+角色表 API/参数位置/识别符号/ruby 标记/二段分隔符都是**按游戏**变化的;
+上一版在导出器与校验器里写死 ERIS 默认值,遇到非 ERIS 或定制构建会静默
+错配。改为每作一份 `text_profile`,导出/校验只读 profile;运行期 hook 不再
+承担任何语义。
+
+### 改动
+
+- `yu-engine::export`: 新增 `TextProfile`(adapter/codec/char_def/text_define/
+  name_api/mark_api/arg_mapping/marks/ruby/two_part_separator);无 profile
+  时 raw 模式:不导 `characters`、不猜标记;profile 存在时写
+  `meta.text_pipeline`,角色表只按 profile 的 `name_api`/参数位置/`char_def`
+  提取,不再硬编码 `es.CHAR.NAME`、`キャラ名定義.txt`、`「`/`『`/`（`。
+- `yu-cli export --text-profile PATH`:读取并校验 profile JSON。
+- `yu-cli unpack <project> [out-dir] [--path VIRTUAL] [--data PATH]
+  [--name-codec ...] [--list] [--force]`:按官方挂载规则合并封包/散盘,
+  只读拆出真实字节;写 `unpack-manifest.jsonl` + `unpack-summary.json`;
+  路径做 Windows 安全归一与越界防护;省略 out-dir 即只列目录。
+- validator:识别符号/ruby/二段分隔符只读 `meta.text_pipeline`(marks 可回退
+  `meta.character_marks`),CLI `--mark`/`--ruby-*`/`--two-part-separator`
+  仅作显式覆盖;三者都没有时跳过语义检查并 warning,不再内置默认值。
+- 文档:skill/schema/profile/unpack 说明同步;profile 模板补
+  `name_api`/`mark_api`(此前缺失导致示例导出 0 角色)。
+
+### 验证
+
+```text
+cargo build --workspace --all-targets
+  → Finished dev profile
+cargo test -p yu-engine --test export
+  → 3 passed(YURIS_SAMPLE_ERIS_ROOT)
+cargo test -p yu-cli --lib
+  → 13 passed(含 unpack safe_component 2 项)
+yu-cli unpack <project-eris> --list
+  → files=1410 dirs=55
+yu-cli unpack <project-eris> .tmp/unpack-eris --path ysbin
+  → files=146 dirs=1 bytes=2273403 skipped=0 failed=0
+yu-cli export <euphoria HD> ... --text-profile eris-profile.example.json
+  → characters=150 choices=53 literals=42637 text=37774
+  → meta.character_marks = 「/『/（;ruby = ≪/／/≫;two_part = ／
+python validate_translate.py .tmp/euphoria-example/translate.json
+  → errors=0
+故意破坏二段名/ruby 的副本
+  → ERROR two-part match string ... must keep '／'
+  → ERROR ruby span count differs(source=1, translation=0)
+```
+
+### 边界
+
+- 名字表/二段名/ruby 的语义只在导出与校验;运行期仍需 hook 或数据层回写
+  把译文送进游戏。`unpack` 目前只读,不重建 YSTB/YPF。
+- 包内文件名按引擎查找键归一(ASCII 小写、0x5C→`/`);尾字节恰为 0x5C 的
+  多字节名会被拆成多级路径。manifest 保留引擎键,内容字节不受影响。
+
+### 实机翻译闭环(2026-12-12)
+
+- 用 `eris-profile.example.json` 导出 euphoria HD:`characters=150 choices=53
+  literals=42637 text=37774`。
+- 填入 27 条正文 + `？？？／恵輔` 角色译文;validator `errors=0`。
+- wgpu 桌面实机点击「最初から始める」:
+  - 旁白显示中文 `怎么回事……怎么了……`;
+  - 二段名行 `？？？／惠辅「呜……」` 名签显示 `？？？`,正文只显示
+    `「呜……」`,没有把匹配串前缀漏进正文。
+- 本轮开场在 s138 末尾回到标题,s139 的 ruby 行未进入实机画面;ruby 行已在
+  `translate.json` 中并通过 validator(ruby 段数/分隔符检查),待用后续存档
+  或路线补拍实机 ruby 截图。
