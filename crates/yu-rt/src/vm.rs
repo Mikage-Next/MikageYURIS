@@ -219,6 +219,10 @@ pub struct BootConfig {
     /// `全角文字表示処理.txt`(字形页计算)依赖**真实字符码**;
     /// 把伪码全局注入会让所有汉字落到同一字形格(实机表现为一排点)。
     pub sjis_lead_remap: Option<u16>,
+    /// 宽松兼容模式:`yscfg.ybn` 的标题长度按文件剩余字节截断,放行
+    /// 第三方重打包写出的“长度=缓冲容量”损伤(仅 loose;strict 保持
+    /// 官方布局裁决)。由宿主按 `--compat-mode` 注入。
+    pub yscf_lenient: bool,
     /// 事件流记录开关(默认开;golden/测试/对拍依赖完整事件流)。嵌入宿主
     /// 跑真实游戏时可关:`Command` 事件的窗口预求值是分派热路径的最大开销
     /// (每个窗口求值两遍)。关闭时 `Diag` 事件与挂号计数照常产出。
@@ -269,6 +273,7 @@ impl Default for BootConfig {
             rng_seed: 5489,
             math3d_position_scale: 1.0,
             sjis_lead_remap: None,
+            yscf_lenient: false,
             // 事件流记录开关(默认开;结构体字段文档有完整说明)。
             record_events: true,
             codecs: CodecConfig::default(),
@@ -603,6 +608,8 @@ pub struct Vm {
     graphics_host: Option<Box<dyn crate::event::GraphicsHost>>,
     /// 声音域同步宿主(可选;SOUND/SOUNDEND 消费 + SOUNDINFO 查询)。
     sound_host: Option<Box<dyn crate::event::SoundHost>>,
+    /// E-mote 域同步宿主(可选;EMOTE 消费 + EMOTEINFO 查询)。
+    emote_host: Option<Box<dyn crate::event::EmoteHost>>,
     /// 存档域同步宿主(可选;SAVE 预约/刷盘 + LOAD 拉取,B1 裁 1-A/2-A)。
     save_host: Option<Box<dyn crate::event::SaveHost>>,
     /// `TASKINFO[SCRIPTPOS]` 的线上格式(按目标存档容器版本由宿主注入;
@@ -877,7 +884,11 @@ impl Vm {
         aux: Option<Box<dyn yu_vfs::DataSource>>,
         cfg: BootConfig,
     ) -> Result<Self, Diag> {
-        let mut tables = TableSet::load_from(src.as_ref(), aux.as_deref(), cfg.script_key)?;
+        let mut tables = if cfg.yscf_lenient {
+            TableSet::load_from_lenient(src.as_ref(), aux.as_deref(), cfg.script_key)?
+        } else {
+            TableSet::load_from(src.as_ref(), aux.as_deref(), cfg.script_key)?
+        };
         let semantics = crate::semantics::SemanticProfile::from_boot(&tables.boot);
         let handler_of =
             crate::vm::handlers::build_handler_table(&tables.boot.yscm, &semantics);
@@ -964,6 +975,7 @@ impl Vm {
             binding,
             graphics_host: None,
             sound_host: None,
+            emote_host: None,
             scriptpos_wire: crate::scriptpos::WIRE_GOSUB_U8,
             save_host: None,
             registry_host: None,
@@ -1362,6 +1374,19 @@ impl Vm {
     /// 取走声音宿主(便于宿主自己持有 `Rc` 状态)。
     pub fn take_sound_host(&mut self) -> Option<Box<dyn crate::event::SoundHost>> {
         self.sound_host.take()
+    }
+
+    /// 安装 E-mote 域同步宿主。安装后 `EMOTE` 在**命令时刻**同步进入
+    /// 宿主;`EMOTEINFO` 通过 [`crate::event::EmoteHost::query`] 取状态并
+    /// 写 `LET`;`SYSTEMINFO[EMOTE]` 读宿主能力位。
+    /// **调用方不得再把同一批事件 drain 后喂给同一个宿主**。
+    pub fn set_emote_host(&mut self, host: Box<dyn crate::event::EmoteHost>) {
+        self.emote_host = Some(host);
+    }
+
+    /// 取走 E-mote 宿主(便于宿主自己持有 `Rc` 状态)。
+    pub fn take_emote_host(&mut self) -> Option<Box<dyn crate::event::EmoteHost>> {
+        self.emote_host.take()
     }
 
     /// 安装存档域同步宿主(B1)。安装后 `SAVE`/`LOAD`/`SAVEEND` 在**命令
@@ -2275,6 +2300,9 @@ impl Vm {
         if let Some(host) = self.sound_host.as_mut() {
             host.advance(now);
         }
+        if let Some(host) = self.emote_host.as_mut() {
+            host.advance(now);
+        }
         let mut sched = std::mem::take(&mut self.scheduler);
         let report = sched.tick_frame(self, now);
         self.scheduler = sched;
@@ -2297,6 +2325,9 @@ impl Vm {
         self.input.advance(next_frame, timeline);
         self.now_ms = now_ms;
         if let Some(host) = self.sound_host.as_mut() {
+            host.advance(now_ms);
+        }
+        if let Some(host) = self.emote_host.as_mut() {
             host.advance(now_ms);
         }
         // 官方 `FUN_004046fc`(0x4046fc)在每帧调度前推进文本;只对停在

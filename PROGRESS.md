@@ -20270,3 +20270,401 @@ yu-cli run <tmp-org-root> --mode headless --frames 30
 
 - 边界: 该容忍依赖 `compat-mode=loose` 信号;若未来补丁包重算了索引
   校验(严格也能启动)且仍带过期窗口,需另立数据级探测。
+
+## 成果 EMOTE-RUNTIME-SERICA (2026-12-13) · 内核接入 Serica 版 yu-emote:PSB 图层装载、`EMOTE`/`EMOTEINFO` 驱动与外部画面合成
+
+- 子模块 `yu-emote` 切到 `935d1cf`(Serica 迁移后的 main;`eluna` 已移除,API 为
+  `EmoteStage`/`EmoteRequest`/`EmoteInfoRequest`)。只改子模块指针,单独一个提交。
+- `yu-gfx`:
+  - 新增 `PsbProbe`(`CG[FILE]` 命令时刻回调)与 `Layer.emote`;
+  - `CGINFO[TEX]` 对 E-mote 层返回 2(普通图像层仍 1、组仍 2);
+  - 探测成功把模型屏幕尺寸写回 `asset_sizes`(`CGINFO[SX/SY]`),并阻止
+    `.psb` 进入图片预热队列;
+  - 屏幕契约混入外部画面代次,`COPY2 ID=:/W0/` 不会复用上一帧快照;
+  - `SWAP` 同步交换 `emote` 标记。
+- `yu-rt`:
+  - 新增 `EmoteHost` 同步宿主,参数按 `cmd.param_names` 转换为 `NamedArg`;
+  - `EMOTE` 在命令时刻投递;`EMOTEINFO` 同步查询并写 `LET`;
+    `SYSTEMINFO[EMOTE]` 读宿主能力位(首个成功外部画面后 = 1);
+  - `ArgValue.array` 保留 `VAR`/`VAR2` 的 `VARNUM` 批量元素。
+- 新增 `crates/yu-emote-host`:
+  - `EmoteStage` 适配:`load_with_key`/`apply`/`advance`/`query_info`/
+    `render`/`render_cpu`;图层 ID 作为 stage 键;
+  - 图层换图/删除同步 `stage.remove`;模型画布 = 渲染目标尺寸;
+  - GPU 模式复用内核 `wgpu::Device/Queue`,soft 模式首次探测到 `.psb` 才惰性
+    创建无窗口设备(非 E-mote 工程不付启动成本);
+  - 缺失 key、PSB 读取/装载失败、渲染失败、CPU 清屏回退均有显式诊断;
+  - `EMOTE` 的 `DATA`/`MESH`/`QUE`/`WIND*` 与 `VAR` 批量继续在适配层处理;
+    `PLAY=2`/`RATIO` 只走 `yu-emote` 的暂定映射,不在内核扩散。
+- 渲染:
+  - `TextureRef::Asset(.psb)` 保持原契约;渲染器按图层/资产键解析宿主实时画面;
+  - wgpu 直接采样 `wgpu::TextureView`(不读回、不上传);soft 用 `render_cpu`
+    的 RGBA 图;
+  - 未修改 `CompositorFrame`/`Op` 契约。
+- `yu-engine`:
+  - wgpu 后端在 boot 时用共享 device/queue 安装宿主;soft 惰性 headless;
+  - tick 后、render 前推进玩家并注册本帧画面;E-mote 图层仍走普通
+    z/alpha/transform/混合路径;
+  - `--emote-key` / `YURIS_EMOTE_KEY`;不硬编码 key;
+  - 非 E-mote 工程跳过 `.psb` 预热与缺资产扫描,soft/wgpu 各跑 5 帧正常。
+- 验证(样本可用时):
+  - `cargo check -p yu-rt -p yu-engine -p yu-emote-host` ✅
+  - `cargo test -p yu-emote-host --test official_psb` ✅(key 由环境变量提供)
+  - `cargo test -p yu-emote-host --test psb_textures_probe` ✅
+  - `cargo test -p yu-engine --lib emote_frame_tests` ✅
+  - `cargo test -p yu-engine --test emote_eris` ✅(已知 DIV-L-002 时显式 SKIP)
+  - `cargo test -p yu-gfx --test psb_probe` ✅
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 8/8
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 6/6
+  - 非 E-mote `project-eris`:`--backend soft/wgpu --frames 5` 正常出帧。
+- 未闭合风险:
+  - `PLAY=2`/`RATIO` 的混合语义仍是 `yu-emote` 暂定映射,待官方对拍;
+  - wgpu 原生计划不支持时会回退 CPU 合成,回退帧保留作者清屏色,透明图层
+    背景可能不正确(已逐层告警,待对拍);
+  - `EMOTEINFO[DATA]` 覆盖全部变量,其中物理/眼部图控制变量不可直接写,
+    `DATA` 往返只保证可直接写变量;字段集合仍待取证;
+  - 同一 `.psb` 资产被多个图层复用时,资产回退表只保留一份;图层表仍按图层
+    独立,只有无图层上下文的转场路径可能歧义;
+  - 引擎级 E-mote 样例句被既有 `DIV-L-002`(sprite 辅助脚本等待环)挡住,
+    用例显式 SKIP;host/渲染器层已用官方 PSB 全链路验证。
+
+
+## 成果 EMOTE-SCREEN-TARGET (2026-12-15) · E-mote 官方屏幕投影/镜像画布与逐帧时钟
+
+- 根因(见 `docs/divergences/DIV-RT-087-emote-screen-target-and-clock.md`):
+  官方 E-mote 层逻辑尺寸是 `2×2`(`FUN_0040e02c` `0x40e039/0x40e041`),
+  `_DXMODE=1` 时引擎用 `FUN_004148e4` 把角色投影到屏幕尺寸 RT,再由
+  `FUN_00414ba4` 忽略层自身 FX/FY/FBX/FBY 全屏 1:1 直铺;旧内核用
+  `800×1080` 模型画布在缩放/裁剪前就丢掉了模型顶部。旧时钟还把单帧
+  E-mote 推进截到 100ms,卡顿后永久慢放。
+- `yu-emote`:
+  - `EMOTE_UPDATE_MS_CAP=100` 退役;`official_update_ticks` 按官方规则:
+    真实 ms 不截断;`>10000ms` 才替换为 `16.6666ms`(一帧);
+  - `EmotePlayer::set_output_flip_x`:CPU 行镜像 + wgpu final pass 镜像 UV,
+    对齐官方 view `_11` 取反;
+  - `EmoteStage::set_canvas`:宿主可把模型画布改为屏幕/脚本画布。
+- `yu-emote-host`:
+  - `EmoteConfig.dx_mode`;
+  - `dx_mode=0`(当前桌面支持的脚本分支):`2×模型 screenSize` 源画布,
+    角色 1:1 渲染后由脚本 `CGACT_SIZE` 缩放/定位,完整保留头顶/侧发;
+  - `dx_mode!=0`:`FUN_004148e4` 等价姿态 + 屏幕尺寸 RT;
+  - 每帧消费 `FX/FY/FBX/FRZ/FMD`,映射为 Serica 的 coord/scale/rot/color;
+  - 修复 `GfxConfig.dx_mode` 未从 `EngineOptions` 注入(帧报告/VM 同值)。
+- 渲染:
+  - soft/wgpu 对 E-mote 外部画面仅在自然尺寸等于当前渲染目标时执行
+    kind==2 全屏 1:1 直铺;其他尺寸保留通用外部画面变换契约。
+- 验证:
+  - `cargo test --release -p yu-emote -p yu-emote-host` ✅
+    (`serica` 6、`stage` 6、`yuris` 5、`official_psb` 2、纹理探针 1);
+  - `cargo test -p yu-emote --lib` ✅ 8/8(含 150ms→9 tick、
+    >10000ms→1 tick、水平镜像单测);
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 8/8;
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 6/6;
+  - 官方 demo 800×600 截图对拍(主机角色区 corr 0.9722、顶部带 corr
+    0.9906、不镜像 corr 0.6732;最佳整数位移 0..1px),头顶完整且方向/
+    缩放/位置一致。
+  - `cargo build --workspace --all-targets` ✅(仅 yu-format/yu-movie-plmpeg
+    既有 `unused_mut` 警告,与本改动无关);
+  - 新增 soft 回归 `screen_sized_emote_external_is_drawn_identity_full_viewport`
+    ✅(9/9 external_texture)。
+- 未闭合:官方 Windows `_DXMODE=1` 的 DXBUF backbuffer 复制层
+  (`0x801508` / `0x409cd8`)尚未建模,桌面继续走 `_DXMODE=0` 等价显示
+  路径;GPU/CPU 双重采样的描边抗锯齿与官方直绘有亚像素差异。
+
+## 成果 EMOTE-LIVE-TINT (2026-12-15) · 保持 E-mote 实时图层绑定与 FMD 着色
+
+- 根因（见 `docs/divergences/DIV-RT-088-emote-live-binding-and-tint.md`）：
+  `es.SP.INFO.CHANGE` 的 `CGACT[COPY2]` 被内核当成普通复制，清掉目标层
+  `emote` 并把纹理替换为静态 Snapshot；随后 `CGINFO[TEX]` 不再是 2，
+  `sp_draw` 跳过每帧 FMD/FEX/FEY/FSD，`emote_external_maps` 也不再注册该层，
+  表现为着色丢失、立绘冻结/消失。另 `CGACT[MEIDO/SAIDO]` 被当作普通原地
+  图像加工烘焙，soft 双重着色、wgpu 持久内容缓存遮住外部新帧。
+- `yu-gfx`：
+  - `cgact_copy` 对活跃 E-mote 目标（`emote && Asset`）保持图层种类与玩家
+    绑定，不写 Snapshot、不清 `emote`；
+  - 活跃 E-mote 层的原地滤镜（`MEIDO/SAIDO/...`）不再记入 `image_log`；
+  - `pending_baked` 不再烘焙 E-mote 目标上的图像加工。
+- `yu-backend-wgpu`：
+  - `LayerSurfaces::invalidate_external`；每帧清理外部画面层的常驻内容与
+    已应用前缀，避免旧外部帧被 `contents` 复用。
+- `yu-emote-host`：
+  - 每帧应用 `EmoteLayerView.color`；中性 `0x808080` 复位为 `0x808080FF`。
+- 验证：
+  - `cargo test -p yu-gfx --test emote_live` ✅ 4/4；
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 7/7；
+  - `cargo test -p yu-backend-wgpu --test surfaces` ✅ 44/44；
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 9/9；
+  - `cargo test -p yu-gfx --test psb_probe --test copy_missing --test emote_live` ✅；
+  - `cargo test -p yu-engine --lib emote_frame_tests` ✅ 1/1。
+## 成果 YSCFG-LOOSE-REPACK (2026-12-13) · 宽松模式放行汉化重打包的 yscfg 标题损伤
+
+### 问题
+
+`<v494-exstia-cf>`(0.494,UIF 汉化重打包)用内核启动失败:
+
+```text
+Fatal[fmt.yscf.field] yscfg.ybn@0x4c: 标题长度 255 超过 0x80
+```
+
+同一份数据官方 v494 exe 实测**能正常启动**,窗口标题逐字等于
+`ysbin/yscfg.ybn` 的 GBK 标题(100 字节,文件尾)。
+
+### 取证
+
+- `ysbin/yscfg.ybn` 178B:宽 `+0x10`=1280、高 `+0x14`=720,
+  `+0x4C u16 = 0x00FF`(重打包写成了缓冲容量),标题 @`+0x4E` 到文件尾
+  共 100B,无尾部填充。
+- 官方 exe 对该字段是短读/容忍语义,不要求「长度 ≤0x80 且精确闭合」。
+- 我们的严格裁决同时要求 `titleLen ≤ 0x80`、`titleOff+titleLen == 文件长`
+  且尾部全零,于是拒启。
+
+### 改动
+
+- `yu-format::yscf::parse_lenient`(仅 loose):
+  - 标题长度超 `0x80` 或超出剩余字节 ⇒ 按文件剩余字节截断;
+  - 标题后的非零尾部填充忽略,不参与布局裁决;
+  - 多个布局闭合时,若唯一一个带非空标题则取它(尾部填充会让空标题
+    布局假闭合);其余仍按不唯一失败。
+- `TableSet::load_from_lenient` + `BootConfig::yscf_lenient`;engine 按
+  `project.checksum_policy() == Loose` 注入(compat-mode auto 第二次尝试/
+  显式 loose)。严格模式完全不变。
+
+### 验证
+
+```text
+cargo test -p yu-format --lib yscf   → 10 passed
+cargo test -p yu-rt --lib            → 185 passed
+cargo test -p yu-engine --lib        → 107 passed
+yu-cli run <v494-exstia-cf> --frames 3
+  → auto: strict 失败 → loose 启动成功(identity yuris=0.494),exit 0
+yu-cli run <v494-exstia-cf> --mode desktop --patch gbk
+  → 窗口打开;UIF font_manager(galgame_font.ttf)自动接管
+```
+
+### 边界
+
+- 宽松仍只放宽**非运行期**字段:宽高、`+0x28` thread 等官方校验保持;
+  其它表(ysc/ysl/ysv/yst_list)仍严格解析。
+- 标题长度截断不改变标题显示的字节内容(取文件内实有部分)。
+
+## 成果 YPF-LOOSE-TAIL (2026-12-13) · 宽松模式放行索引任意遗留尾块
+
+### 问题
+
+`compat-mode=loose` 下 YPF 仍只允许三种索引尾部:恰好走满、≤7 字节全零
+对齐、旧代 `4 × entryCount` 遗留块。第三方重打包工具追加其它长度/内容
+的尾部时仍报 `index walk ended ... (delta N)` 拒启。
+
+### 取证
+
+官方 v466/v476 装载器只按 `entryCount` 走条目、尾部从不解析
+(LEGACY-YPF-TAIL 已记);条目本身仍逐项校验 offset/csize/名字哈希。
+尾部字节不参与任何运行期数据。
+
+### 改动
+
+- `parse_index` 新增 `loose` 参数:条目已按 `entryCount` 走满且无条目级
+  reject 时,任意尾部长度/内容置 `loose_tail_ignored`,参与 `closed`。
+- 布局裁决仍由 `Candidate::full()` = 全量名字哈希命中兜底:尾部放宽
+  不会让错误 profile 通过。
+- 严格模式不变;`4×entryCount` 已知规则保留。
+
+### 验证
+
+```text
+cargo test -p yu-vfs --lib            → 60 passed
+yu-cli run <v494-exstia-cf> --frames 3 → 启动成功,exit 0
+yu-cli run <v555-spin2> --patch big5 --frames 3 → 启动成功,exit 0
+```
+
+### 边界
+
+- 只放宽“条目走满后的尾部”;条目不足、条目字段越界、名字哈希全不中
+  仍拒绝。
+- `ysl`/`ysv`/`yst_list` 的尾部仍严格:它们的尾部参与 Old/New 布局
+  裁决,放宽会产生错误表,不属于“确定无危害”。
+
+## 成果 ANDROID-GPU-FALLBACK (2026-12-13) · 移动 GPU 后端回退与 GLES 文本空白收口
+
+### 现象与证据
+
+- 华为 Pura 70(ADY-AL10,Maleoon 910,HarmonyOS 4.2)实机:选 Vulkan 闪退;
+  选 GLES 能进游戏,但**正文全部空白**(菜单/立绘正常)。
+- 对方 `yu-kernel.jsonl`(Tyranor 外置日志)实证:
+  - `gpu: requested=gl actual=Gl adapter=Maleoon 910 text_storage=true`;
+  - `Shader compilation failed: 0:18: S0001: Image has to be qualified as
+    'readonly', 'writeonly' or both.`;
+  - 该错误被 wgpu 报成 `Internal`(uncaptured),但
+    `Device::create_compute_pipeline` 仍返回管线对象;
+  - 之后每帧 `ComputePipeline ... is invalid`(SetPipelineCompute/
+    Queue::submit 校验失败),`atlas` 有字形、`text_cpu[rb=0us x0 ...]`
+    说明 CPU 文本从未接管 → 字形一个像素都没写进图层。
+  - 字体链正常(`SimSun` 导入、238 faces、`locked by host`),
+    **不是鸿蒙没读到字体**。
+- 本机 Adreno 750(Redmi K80,Android 15)logcat:`gpu: gl 不可用:
+  platform.gpu.device request_device 失败 ... Limit
+  'max_storage_buffers_per_shader_stage' value 8 is better than allowed 4`
+  → GLES 兜底整条路失效,两后端都不可用时宿主报 Fatal,表现为闪退。
+
+### 根因
+
+1. `GpuContext::new` 固定请求 `wgpu::Limits::default()`(桌面档,
+   `max_storage_buffers_per_shader_stage=8`),移动 GLES / Vulkan 1.0
+   只保证 4 → `request_device` 直接拒绝,回退到 GLES 也建不出设备。
+2. `TextGpuRenderer::new` 的 error scope 只抓 Validation/OOM,GLES 驱动把
+   着色器编译失败报成 `Internal`,抓不到 → invalid 管线被当成可用;
+   文本目标又已记 `note_text_baked`,缓存命中后永不复查 → 整层空白。
+3. Android `auto` 原为 Vulkan 优先(为绕开 GLES 文本缺陷);移动 Vulkan
+   驱动崩溃率高(Maleoon / 模拟器 gfxstream),而 GLES 文本缺陷已有
+   CPU 合成兜底。
+
+### 改动
+
+- `yu-backend-wgpu::GpuContext::new`:
+  - 请求的 limits 用 `or_worse_values_from(&adapter.limits())` **收紧到
+    适配器支持值**(只降不升),收紧时 WARN 打印摘要;
+  - 启动 INFO 打印选卡快照:`adapter/backend/device_type/vendor/
+    text_storage/rgba8unorm flags/limits`。
+- `text_gpu::probe`:建完管线后**真跑一次 compute**并读回两个像素
+  (`blend=0` replace + `blend=1` over,覆盖 store 与 read-modify-write);
+  任一像素不符(或 invalid 管线在 `set_pipeline` 触发的 Validation)即
+  返回错误,`from_context` 关闭 GPU 文本、改走 CPU 合成。
+  - 成功/失败/未启用三种结果都有 INFO/WARN 日志(含 backend/adapter/原因)。
+- `GpuBackend::android_auto_ladder` 改回 **GLES → Vulkan**;显式
+  `gles`/`vulkan` 仍是单步链、不静默换后端(单测锁定)。
+- host-android:启动时查 `android.hardware.vulkan.version` 平台特性,
+  false 时 auto 跳过 Vulkan、显式 Vulkan 直接报错——避免不完整 loader
+  在 `vkCreateInstance` 内 SIGSEGV。
+  - 该查询必须用 JNI **全局引用**:`ndk-context` 保存的是局部引用,跨
+    JNI 调用使用会崩(实测 ART `GetObjectClass` 空指针)。
+- 帮助文案/i18n 同步为「自动优先 GLES,失败回退 Vulkan」。
+
+### 验证
+
+```text
+cargo check -p yu-host-android                        → ok
+cargo test -p yu-backend-wgpu --lib                   → 17 passed
+cargo test -p yu-backend-wgpu --test wgpu             → 42 passed(桌面 Vulkan,探针通过)
+tools/android/build.sh arm64-v8a(YURIS_SO_ONLY=1)     → ok(so 25M)
+```
+
+### 现场日志速查(给对方排查用)
+
+- `[gpu] platform: android.hardware.vulkan.version=...` 平台能力;
+- `[wgpu] adapter=... backend=... text_storage=... rgba8unorm=... limits[...]`
+  选卡与能力;
+- `[wgpu] 适配器 ... limits 低于请求值,已收紧: ... → ...` 是否被裁;
+- `[text-gpu] 启用 / 禁用,回退 CPU 合成 / 未启用: ...` 文本路径及原因。
+
+## 成果 ANDROID-AUDIO-LATENCY (2026-12-15) · 安卓输出改 Oboe LowLatency + 30ms 环水位 + 触摸 tick 前注入
+
+### 问题
+
+安卓实机点击正文推进时,语音明显慢半拍(桌面端无此现象)。真机日志实证:
+- cpal 的 oboe 后端不暴露 PerformanceMode,默认走大缓冲路径:44.1kHz
+  每次回调 ~42ms(`dev[cbs=24 out=960ms/s]`);
+- 交付环 `TARGET_MS=300`(低水位 240ms)持续预渲染,新语音排在已进环的
+  240~300ms 音频之后;
+- 首次把环降到 60ms 后,低水位 40ms 仍小于设备回调块 42ms,正常播放就会
+  被误判欠载,自适应一路抬到 110~130ms,叠加设备缓冲仍 ~150~200ms。
+
+### 改动
+
+- `host-android/src/sound.rs`:
+  - Android 目标直接用 `oboe` crate 开流:`PerformanceMode::LowLatency` +
+    `Shared` + 48kHz + F32 Stereo(回退 44.1kHz),启动日志打印实际
+    `rate/fpc/cap_frames/perf`;错误回调置 restart,看门狗保留;Start 前先
+    公布新流格式并清环。
+  - 回退环水位:`TARGET_MS=30/BURST_MS=10`(低水位 20ms);欠载 +10ms
+    (上限 100ms),稳定 2s 后 -5ms 收回;空闲不预渲染静音;补货周期不再额外
+    sleep,补到目标水位后才小睡;`SpscRing::pop_into_stereo` 零拷贝
+    供 Oboe 回调直读。
+- `yu-sound/src/state.rs`、`movie.rs`:`has_active_audio()` / `is_playing()`
+  供交付层空闲判定;新增 `has_active_audio_requires_playing_layer` 单测。
+- `android/.../MainActivity.java`:触摸/光标注入从 `nativeTick()` 之后移到
+  之前(省 1~2 帧 ≈17~33ms);模态清队列保留;延迟清光标不吞新点击。
+
+### 验证
+
+```text
+cargo test -p yu-sound --lib         → 21 passed
+cargo test -p yu-sound --test state  → 56 passed
+cargo check -p yu-host-android -p yu-host-desktop → ok
+BUILD_TYPE=release YURIS_APK_VARIANTS=arm64-v8a tools/android/build.sh arm64-v8a → BUILD SUCCESSFUL
+adb install -r target/android-apks/app-release-arm64-v8a.apk → Success(Redmi K80,Android 15)
+```
+
+真机 logcat(改后):
+```text
+[sound] 音频流就绪: device=oboe req_rate=48000 rate=48000 ch=Stereo fpc=0 cap_frames=1536 perf=LowLatency
+```
+26s 实测仅启动阶段一次欠载(30ms→40ms),稳态无欠载日志;主观点击→语音
+同步明显改善(主人确认「好很多了」)。
+
+### 边界
+
+- `cap_frames=1536`(32ms)为设备缓冲容量;fpc=0 由系统决定回调块,
+  LowLatency 快路径生效。高延迟蓝牙路由仍叠加系统自身延迟。
+- 未在其它 Android 机型/模拟器上回归;非 Android 构建仍走 cpal 分支以保证
+  宿主单测可链接。
+
+## 成果 ANDROID-EMOTE-SERICA (2026-12-15) · 修复 Android 构建 Serica 共享库链路
+
+### 问题
+
+发布工作流 Android 构建失败两处:
+- `release.yml` checkout 未拉取子模块,报 `no matching package named yu-emote`;
+- 补上递归拉取后,`serica-sys` CMake 报 Android 必须 `ANDROID_STL=c++_shared`,
+  且 Serica 在 Android 上是 `SHARED` 库,原 `build.rs` 仍按静态库配置。
+
+### 改动
+
+- `yu-emote` 子模块 `crates/serica-sys/build.rs`:Android 目标显式传 NDK
+  toolchain、`ANDROID_ABI`/`ANDROID_PLATFORM`/`ANDROID_STL=c++_shared`,
+  并改为链接 `dylib=serica` + `dylib=c++_shared`;桌面端仍静态链接。
+- `tools/android/build.sh`:导出 `ANDROID_NDK_HOME/ROOT` 与 `ANDROID_PLATFORM`;
+  Windows 将 SDK 自带 cmake/ninja 加入 PATH 并默认 Ninja;构建后把
+  `libserica.so` 一并拷入 `jniLibs/<abi>/` 并 strip。
+- `release.yml` checkout 增加 `submodules: recursive`;发布说明同步
+  so 包含 `libserica.so`。
+
+### 验证
+
+```text
+cargo check --workspace --all-targets → ok
+ANDROID_NDK_HOME=<NDK r27> YURIS_SO_ONLY=1 BUILD_TYPE=release \
+  bash tools/android/build.sh arm64-v8a x86_64
+  → 两 ABI 产出 libyu_host_android.so + libserica.so + libc++_shared.so
+BUILD_TYPE=release YURIS_APK_VARIANTS=universal,arm64-v8a,x86_64 \
+  bash tools/android/build.sh arm64-v8a x86_64 → BUILD SUCCESSFUL
+llvm-readelf -d: libyu_host_android.so NEEDED libserica.so/libc++_shared.so;
+  libserica.so SONAME=libserica.so, NEEDED libc++_shared.so
+APK 校验: 三个 APK 均含对应 ABI 的 libserica.so/libc++_shared.so
+```
+
+### 边界
+
+- 尚无连接真机做 E-mote 实机运行回归;已通过 ELF 依赖与 APK 打包校验。
+- 仅覆盖 arm64-v8a / x86_64(与 app minSdk 24 一致)。
+
+## 成果 ANDROID-SHELL-OVERLAY (2026-12-16) · 安卓壳右上角悬浮控制条与局内信息开关
+
+### 改动
+
+- `MainActivity.java`:移除右下角常驻小圆钮,改为右上角低透明度悬浮控制条:
+  - 固定右上角(上 16dp / 右 20dp),启动首次自动展示约 6 秒后 q 弹动画收起;
+  - 收起后显示右上角边缘短条,8 秒后滑出隐藏;手动滑动短条区域
+    (右侧 36dp、短条上下 20~100dp)第一次显示短条、第二次拉出面板;
+  - 面板手动打开不自动消失,可点外部/右滑/收起按钮/返回键关闭;
+  - 面板按钮:收起、触摸/鼠标模式、INFO(同时切换 FPS 浮层与版本角标,
+    初态跟随传入 show_hud / version_badge)、CTRL(快进,点击画面自动松开)、ESC;
+  - 系统返回手势与旧 onBackPressed 拦截为面板开关,全面屏返回不退出游戏;
+  - 右侧标记区域申请系统手势排除,避免手势被系统抢走。
+- 展开/收起用 Overshoot/AnticipateOvershoot 缓动,边缘短条用 260ms 平移显隐。
+
+### 验证
+
+```text
+gradle --offline --no-daemon :app:assembleRelease → BUILD SUCCESSFUL
+adb install -r target/android-apks/app-release-ui-preview.apk → Success(Redmi K80)
+```

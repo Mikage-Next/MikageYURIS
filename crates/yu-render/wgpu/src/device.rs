@@ -102,9 +102,12 @@ impl AdapterSummary {
 /// `gles`/`gl` 同义,`dx12`/`metal` 等按名字直接映射到 `wgpu::Backends`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
-    /// 平台最优顺序:桌面按 wgpu 默认(`PRIMARY`),Android 先 Vulkan 再
-    /// GLES(GLES 的 `read_write` storage image 翻译不完整,GPU 文本管线
-    /// 会建失败;Vulkan 正常)。
+    /// 平台最优顺序:桌面按 wgpu 默认(`PRIMARY`),Android **先 GLES 再
+    /// Vulkan**。移动 Vulkan 驱动是崩溃率最高的组件(华为 Maleoon 实测
+    /// 选 Vulkan 直接闪退,模拟器 gfxstream 在 `vkQueueSubmit` 崩溃);
+    /// 本引擎是纯 2D 图元 + 纹理合成,GLES 足够。GLES 的 `read_write`
+    /// storage image 翻译不完整只会让 GPU 文本 pass 停用、文本回退 CPU
+    /// 合成(见 `text_gpu::probe`),不影响正确性。
     #[default]
     Auto,
     /// wgpu 默认后端集(`PRIMARY`:Windows DX12+Vulkan,macOS Metal)。
@@ -165,8 +168,8 @@ impl GpuBackend {
     ///
     /// `Some` 项 = 只试这一个(显式选择不许静默换后端);`Auto` = 按平台
     /// 给顺序:
-    /// - `cfg(target_os = "android")`:Vulkan → GLES(GLES 的
-    ///   `read_write` storage image 翻译不完整,GPU 文本管线建失败);
+    /// - `cfg(target_os = "android")`:GLES → Vulkan(移动 Vulkan 驱动
+    ///   崩溃率高,见 [`Self::Auto`] 注释);
     /// - 其余:`PRIMARY` 单步(wgpu 自己排序)。
     pub fn ladder(self) -> Vec<(&'static str, wgpu::Backends)> {
         if let Some(backends) = self.backends() {
@@ -182,15 +185,18 @@ impl GpuBackend {
         }
     }
 
-    /// Android `auto` 的固定顺序:Vulkan 优先,GLES 兜底。
+    /// Android `auto` 的固定顺序:GLES 优先,Vulkan 兜底。
     ///
-    /// GLES 的 `read_write` storage image 在 naga→GLSL 路径上缺访问限定符,
-    /// GPU 文本管线会建失败(`text glyph pipeline invalid`);Vulkan 正常。
+    /// 反转理由(2026-12-13):原先是 Vulkan 优先,只为绕开 GLES 文本
+    /// pass 的 naga→GLSL 缺陷;现在 GPU 文本在建管线后会跑一次像素探针,
+    /// 不可用就回退 CPU 合成(`text_gpu::probe`),文本不再依赖 Vulkan。
+    /// 而 Vulkan 在移动端恰恰是最容易崩的:华为 Maleoon(Mate 60/Pura 70)
+    /// 选 Vulkan 直接闪退、模拟器 gfxstream 在 `vkQueueSubmit` 崩溃。
     #[cfg(any(target_os = "android", test))]
     fn android_auto_ladder() -> Vec<(&'static str, wgpu::Backends)> {
         vec![
-            ("vulkan", wgpu::Backends::VULKAN),
             ("gles", wgpu::Backends::GL),
+            ("vulkan", wgpu::Backends::VULKAN),
         ]
     }
 }
@@ -233,6 +239,12 @@ pub struct GpuContext {
     /// Box-filter pipeline that shrinks scaled targets back to game size
     /// (built on first use).
     pub(crate) downsample: std::sync::Arc<std::sync::OnceLock<crate::downsample::Pipeline>>,
+    /// 宿主外部画面(`Content`)的占位 `wgpu::Texture` 句柄。
+    ///
+    /// 外部画面只提供 `TextureView`(所有权在 E-mote 播放器),但 `TexRef`
+    /// 需要一个可持有/克隆的 `wgpu::Texture`。采样永远走 `TexRef.view`
+    /// (宿主 view),这张 1×1 纹理只做句柄占位;外部源的读回显式拒绝。
+    external_stub: std::sync::Arc<std::sync::OnceLock<wgpu::Texture>>,
 }
 
 impl std::fmt::Debug for GpuContext {
@@ -292,10 +304,43 @@ impl GpuContext {
         } else {
             wgpu::Features::empty()
         };
+        // `Limits::default()` 是**桌面**档(如
+        // `max_storage_buffers_per_shader_stage = 8`),移动 GLES/Vulkan 1.0
+        // 只保证 4:直接请求会被 `request_device` 拒绝,表现为「后端明明
+        // 在,却连设备都建不出来」——Android 实测 Adreno 750 GLES 报
+        // 「value 8 is better than allowed 4」,GLES 兜底整条路失效。
+        // 这里把请求值收紧到适配器支持的范围(只降不升):能跑的适配器
+        // 行为不变,移动适配器拿到它能给的最大值。
+        let requested_limits = options.limits.clone();
+        let limits = requested_limits
+            .clone()
+            .or_worse_values_from(&adapter.limits());
+        if limits != requested_limits {
+            log::warn!(
+                target: "yu-render",
+                "[wgpu] 适配器 {} 的 limits 低于请求值,已收紧: {} → {}",
+                info.name,
+                limits_summary(&requested_limits),
+                limits_summary(&limits)
+            );
+        }
+        // 启动即留一份完整选卡快照:现场排查「为什么选了这个后端 / 文本
+        // 为什么走 CPU」只需要这一行 + 后面的 text-gpu 行。
+        log::info!(
+            target: "yu-render",
+            "[wgpu] adapter={} backend={} device_type={} vendor={:#x} text_storage={} rgba8unorm={:?} limits[{}]",
+            info.name,
+            backend_name(info.backend),
+            device_type_name(info.device_type),
+            info.vendor,
+            text_storage,
+            format_flags,
+            limits_summary(&limits)
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("yu-backend-wgpu device"),
             required_features: features,
-            required_limits: options.limits.clone(),
+            required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -326,7 +371,32 @@ impl GpuContext {
             backend: info.backend,
             text_storage,
             downsample: Default::default(),
+            external_stub: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    /// 外部画面内容的占位句柄(全进程单例;见字段注释)。
+    pub fn external_stub(&self) -> wgpu::Texture {
+        self.external_stub
+            .get_or_init(|| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("yu-external-stub"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            })
+            .clone()
     }
 
     /// `max_texture_dimension_2d`;所有离屏/屏幕目标都要先过这个门。
@@ -455,6 +525,21 @@ fn device_type_name(device_type: wgpu::DeviceType) -> &'static str {
     }
 }
 
+/// 关键 limits 的短摘要(只列移动端最容易不达标的几项)。
+///
+/// 完整 `Debug` 有几十个字段,日志里读不出重点;真机定位只需要这四个
+/// (`max_texture_dimension_2d` 决定画布上限,storage buffer/texture 数
+/// 决定 GPU 文本与合成 pass,bind group 数决定多纹理绑定)。
+fn limits_summary(limits: &wgpu::Limits) -> String {
+    format!(
+        "tex2d={} storage_buffers={} storage_textures={} bind_groups={}",
+        limits.max_texture_dimension_2d,
+        limits.max_storage_buffers_per_shader_stage,
+        limits.max_storage_textures_per_shader_stage,
+        limits.max_bind_groups
+    )
+}
+
 fn backends_name(backends: wgpu::Backends) -> &'static str {
     if backends == wgpu::Backends::PRIMARY {
         "primary"
@@ -510,10 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn android_auto_prefers_vulkan_then_gles() {
+    fn android_auto_prefers_gles_then_vulkan() {
         let ladder = GpuBackend::android_auto_ladder();
-        assert_eq!(ladder[0], ("vulkan", wgpu::Backends::VULKAN));
-        assert_eq!(ladder[1], ("gles", wgpu::Backends::GL));
+        assert_eq!(ladder[0], ("gles", wgpu::Backends::GL));
+        assert_eq!(ladder[1], ("vulkan", wgpu::Backends::VULKAN));
     }
 
     #[test]

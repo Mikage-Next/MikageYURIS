@@ -38,25 +38,22 @@
 > [!WARNING]
 > **兼容性提醒**：YU-RIS 版本繁多（BETA 2/3/4、5xx 商业分支等），版本号不足以完全区分 ABI 与存档布局。存档与官方引擎大部分可以互通；如果遇到无法使用、存档读写异常等其它问题，欢迎[提 issue](https://github.com/NotFaceGUI/yuris-kernel/issues)，附上 `yu-trace` 记录便于定位。重要存档请先备份。
 >
-> E-mote 家族因未找到非官方语料、只能以官方 DLL 为 oracle，主线暂缓，依赖 E-mote 的角色可能不显示。
-
 > **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、UIF 数据层（`uif_config.json` / `uif_config.dat`）、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
 
 ## 简介
 
-`yuris-kernel` 是 YU-RIS 引擎的兼容运行时，仓库不包含官方引擎代码、游戏数据或存档。
+`yuris-kernel` 是 YU-RIS 引擎的兼容运行时，仓库不包含官方引擎代码、游戏数据或存档。它用 Rust 从零实现，以官方引擎的可观测行为为唯一真值，目标是直接运行原版游戏数据并与官方存档、补丁互通。
 
-- **多版本覆盖** —— 官方系列 BETA 2 / BETA 3 / BETA 4：
-  BETA 4 主线（0.450–0.495）、BETA 3（0.276–0.292）与官方商业 5xx 分支
-  （0.500–0.555，同一命令表族）可用，BETA 2（0.255）适配中。v500 封包、v555 七表
-  可读，0.554 的 `ysc`/`yse` 与 v555 逐字节相同（仅版本字段差 1）；27 张 0.255–0.495
-  系统变量 ABI 表已入册，另有 v555 1000 槽实测表（`docs/formats/v555-*`）。
-- **双渲染后端** —— `soft`（CPU，确定性参考）与 `wgpu`（GPU，桌面 / Android 主路径）。
-- **多宿主** —— Windows 桌面、headless / 本地服务、浏览器呈现（调试）、Android。
-- **汉化与存档** —— `original` / `gbk` / `big5` / `cp949` / `cp1252` / `utf8` / `tunnel` 七条文本路线；
-  `translate.json` 运行时替换角色/选项/UI/正文（CP932 自动扩隧道）；
-  `.sd` 存档与桌面字节一致。
-- **可观测** —— `yu-trace` 录制 / 回放 / diff，用于和官方引擎逐帧对拍。
+### 能做什么
+
+| 能力 | 说明 |
+| --- | --- |
+| **运行游戏** | 覆盖官方 BETA 2 / BETA 3 / BETA 4（0.255–0.495）与官方商业 5xx 分支（0.500–0.555）；v500 封包、v555 七表与剧本链可读可执行，0.554 的 `ysc`/`yse` 与 v555 逐字节相同（仅版本字段差 1）；0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 等商业样本已实机跑到对话、标题与播片（见[演示](#演示)） |
+| **格式解析** | **封包**：`.ypf`（0.255–0.495 LenEncNot 索引 / 逐字节取反名 / zlib，0.495 名字键 0xFF + MurmurHash2；0.500 Meta22 / 明文 zlib / xxh32 校验）、`pac/*.ypf` 按名挂载 + `update1..9.ypf` 叠加、散盘 `data/`。**表与脚本**：`ysc`（YSCM）、`ysl`（YSLB）、`ysv`（YSVR）、`yst_list`（YSTL）、`yse`（YSER）、`yst`（YSTD）、`yscfg`（YSCF，四种头部布局）、`yst%05d`（YSTB V5 执行）、5xx `scenario/*.txt` 剧本 DSL（`#标签`、`\命令`、宏）。**图像**：PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF、YCG（method 0/1）、YDG（QOI/WebP 瓦片）、PSB（0.495 图像码 5，E-mote 模型经 `yu-emote` 解析/渲染）。**音频**：WAV PCM / ACM WAVE、OGG Vorbis、OGG Opus。**存档**：`.sd`（YSSD）读写、`yssfs.dat` 读取 |
+| **影片播放** | **内置**纯 Rust 后端：MPEG-1 program stream（`.mpg` / 伪装成 `.ypf` 的 MPEG-PS，含 MP2 音频）与 **YMV**（YSMV 双平面逐帧 JPEG，带独立 alpha，作为图层帧动画）。**桌面** `auto` 额外调用系统 `ffmpeg`/`ffprobe` 播放 WMV/ASF（VC-1）、AVI、FLV、MP4、MKV、WebM 等 FFmpeg 支持的任意容器与音轨（`--movie-backend` 取 `auto` / `builtin` / `external`）。**Android** `auto` 优先内置全量 FFmpeg 软解（约 474 解码器 / 353 解复用器，覆盖 ASF/WMV、AVI、FLV、RM/RMVB、MPEG-PS/TS、MP4/MKV/WebM，以及 WMA/MP2/3/AAC/AC-3/DTS/FLAC/Vorbis/Opus 等音轨），打不开再用系统 MediaCodec 硬解，最后回退内置 MPEG-1 |
+| **E-mote** | 内置 Serica 版 `yu-emote` 子模块：`.psb` 模型装载、`EMOTE` / `EMOTEINFO` 驱动与图层合成（soft / wgpu）；支持实时图层绑定与 FMD 着色、官方屏幕投影 / 镜像画布与逐帧时钟对齐；模型 body key 通过 `--emote-key` 或 `YURIS_EMOTE_KEY` 提供（不硬编码） |
+| **存档互通** | `.sd` 读写覆盖 0.263 旧式记录容器（0x107）、0.466（0xC0）、0.47x（0x138）、0.48x–0.495 与 v555（0x1E0）、0.481 商业构建（0x1E1）等版本布局；支持 zlib / Snappy 写盘（`--save-codec`）、DNO=1024、500 槽内存包与官方缩略图；官方存档 parse → rebuild 逐字节一致，存档与官方引擎大多数可以互通（重要存档请先备份），桌面与 Android 写出的 `.sd` 逐字节一致 |
+| **汉化补丁** | **7 条文本路线**：`gbk`（简体）、`big5`（繁体）、`cp949`（韩文）、`cp1252`（西欧）、`utf8`（UTF-8 本地化）、`tunnel`（SJIS 隧道，需 `sjis_ext.bin`）、`original`（原版 CP932），`auto` 自动识别；支持散盘 `ysbin/` 数据补丁（散盘覆盖封包）、`translate.json` 运行时翻译（角色 / 选项 / UI 字面量 / 正文，CP932 自动扩隧道，不写回数据）、`hook.ini` + TTF 补丁字体、UIF 数据层（`uif_config.json` / `uif_config.dat`）、v555 `config.sd` 原生多语言（`scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/`）；**不支持** exe/DLL 注入类补丁与自动回写 YPF 封包 |
 
 ## 支持范围
 
@@ -105,11 +102,13 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 图像 | PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF | 解码 |
 | | YCG 容器（`.ycg`，或 4.7x/4.8x 包内伪装成 `.png` 的 `YCG\0`）：method 0 裸 BGRA / method 1 两段 zlib，输出 BGRA→RGBA | 解码 |
 | | `.ydg`（0.500 容器；QOI/WebP 行瓦片，拼回整图） | 解码 |
-| | `.psb`（0.495 图像码 5） | 识别，无解码器（显式 `asset.unsupported`） |
+| | `.psb`（0.495 图像码 5） | E-mote 模型由 `yu-emote` 装载/渲染（`EMOTE` 图层）；普通图像路径无独立解码器 |
 | 音频 | WAV PCM / ACM WAVE（非 PCM tag 走系统 ACM） | 解码 |
 | | OGG Vorbis / OGG Opus（0.500） | 解码 |
-| 影片 | MPEG-1 program stream（`.mpg` / 伪装成 `.ypf` 的 MPEG-PS）、YMV（YSMV 双平面帧序列） | 播放 |
-| 存档 / 配置 | `.sd`（YSSD；0x138/0x1E0/0x1E1 布局、DNO=1024、500 槽内存包） | 读写 |
+| 影片 | 内置：MPEG-1 program stream（`.mpg` / 伪装成 `.ypf` 的 MPEG-PS，含 MP2 音频）、YMV（YSMV 双平面帧序列） | 播放 |
+| | 桌面外置：系统 `ffmpeg`/`ffprobe`（WMV/ASF、AVI、FLV、MP4、MKV、WebM 等任意 FFmpeg 支持的容器与音轨） | 播放（`auto` 优先，缺失回落内置） |
+| | Android 外置：内置全量 FFmpeg 软解 + 系统 MediaCodec 硬解（`auto` 软解优先；`--movie-backend` / 设置可强制路由） | 播放 |
+| 存档 / 配置 | `.sd`（YSSD；0x107 旧式记录 / 0xC0 / 0x138 / 0x1E0 / 0x1E1 等布局、zlib/Snappy、DNO=1024、500 槽内存包、缩略图） | 读写 |
 | | `yssfs.dat`（存档路径设置，128 字节定长记录，`_SAVE_PATH_TYPE` @ +0x54） | 读 |
 
 ### 文本与字体
@@ -122,6 +121,21 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
 | 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
 | 缺字回退 | 翻译模式与非 CP932 补丁路线（GBK/Big5/CP949/CP1252/UTF-8）自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
+
+
+## 演示
+
+| 0.454 · 对话 | 0.466 · 对话 | 0.474 · 标题画面 |
+| :---: | :---: | :---: |
+| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 对话" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 对话" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 标题画面" height="150"></a> |
+| **0.481 · 标题画面** | **0.481 · 对话** | **0.494 · 对话** |
+| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 标题画面" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 对话" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 对话" height="150"></a> |
+| **0.500 · 标题画面** | **0.500 · 对话** | **0.555 · 对话** |
+| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 标题画面" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 对话" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 对话" height="150"></a> |
+| **0.555 · 官方中文** | **0.263 · 对话** | **0.263 · 标题画面** |
+| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 官方中文" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 对话" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 标题画面" height="150"></a> |
+| **0.289 · 对话** | **0.290 · 对话** | **0.555 · 视频播放** |
+| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 对话" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 对话" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 视频播放" height="150"></a> |
 
 
 ## 下载
@@ -199,6 +213,9 @@ target/release/yu-cli run "<project>" --mode desktop --patch tunnel
 # 换钥作品:显式指定脚本密钥(8 位十六进制;缺省自动探测);存档写盘压缩
 target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
   --script-key 0x1A2B3C4D --save-codec snappy
+
+# E-mote 模型 body key(十进制或 0x 十六进制;缺省读 YURIS_EMOTE_KEY)
+target/release/yu-cli run "<project>" --mode desktop --emote-key 0x175058C9
 ```
 
 ## 自有翻译流程
@@ -282,6 +299,13 @@ flowchart LR
 > `sc_tw_scenario/` 三份变体由 `config.sd` 的语言号选择，codec 分别为
 > CP932 / GBK / Big5；`--patch gbk` 只用于汉化补丁/旧工程。
 
+<table>
+<tr>
+<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK 汉化"><br><sub><b>GBK 汉化</b></sub></td>
+<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS 隧道"><br><sub><b>SJIS 隧道</b></sub></td>
+</tr>
+</table>
+
 ## Android
 
 so + 轻量 Java 壳
@@ -290,6 +314,8 @@ so + 轻量 Java 壳
 - 安装后选游戏目录即可运行；存档写 `<游戏目录>/save/`，`.sd` 与桌面字节一致。
 - 输入：触摸 = 鼠标左键，双指上下滑 = 滚轮，右下角切换虚拟光标。
 - 退出：脚本 `END` 后回到配置界面。
+
+<p align="center"><img src="docs/assets/android/title.jpg" alt="Android 宿主实机运行" width="720"></p>
 
 ## 架构
 
@@ -413,9 +439,11 @@ cargo test --workspace
 - 宿主：`REGINFO` 桌面已接（Windows 注册表）；Android 已接
   `translate.json`/`nativeStatus` 统计；Linux / macOS 桌面与真 wasm
   （内存数据源 + 浏览器存档）未验证。
-- 影片：MPEG-1 program stream 可播（视频 + MP2 音频）；MPEG-2 / AVI / FLASH
-  等需新的媒体 / Flash 宿主；`MOVIE[PLAY=0]` 与音视频时钟漂移未对齐。
-- E-mote：子模块 `yu-emote/`，主线暂缓。
+- 影片：内置后端可播 MPEG-1 program stream（视频 + MP2 音频）与 YMV；桌面
+  经系统 `ffmpeg`、Android 经内置全量 FFmpeg + MediaCodec 覆盖 WMV/ASF、
+  AVI、FLV、MP4/MKV/WebM 等更多容器（`auto` 下可用）；FLASH 等仍需新的
+  Flash 宿主；`MOVIE[PLAY=0]` 与音视频时钟漂移未对齐。
+- E-mote：已接入 Serica 版 `yu-emote` 子模块，`.psb` 模型装载、`EMOTE` / `EMOTEINFO` 驱动与 soft / wgpu 合成已落地（详见 `docs/emote-parity.md` 与 `PROGRESS.md`）；残余：`PLAY=2` / `RATIO` 暂定映射待对拍、`EMOTEINFO[DATA]` 往返仅保证可直接写变量、官方 `_DXMODE=1` 的 DXBUF 复制层尚未建模。
 
 ## 文档
 
@@ -453,7 +481,7 @@ cargo test --workspace
 ## 相关仓库
 
 - [yu-emote](https://github.com/NotFaceGUI/yu-emote) — E-mote（PSB/EMT）数据层与
-  运行时；以子模块挂在 `yu-emote/`，暂缓开发。
+  运行时（Serica）；以子模块挂在 `yu-emote/` 并已接入内核。
 
 ## 免责声明
 

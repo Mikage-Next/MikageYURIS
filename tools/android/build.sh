@@ -124,6 +124,31 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) CC_SUFFIX=".cmd" ;;
 esac
 
+# 子模块 Serica 的 CMake 构建要靠 NDK 环境变量定位 android.toolchain.cmake；
+# 平台 API 与 app minSdk 对齐。libserica.so 由构建脚本写到专用暂存目录。
+export ANDROID_NDK_HOME="$NDK"
+export ANDROID_NDK_ROOT="$NDK"
+export ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-$API}"
+SERICA_STAGE_DIR="$REPO_ROOT/target/android-serica"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) SERICA_STAGE_DIR="$(cygpath -m "$SERICA_STAGE_DIR")" ;;
+esac
+mkdir -p "$SERICA_STAGE_DIR"
+export YURIS_SERICA_STAGE_DIR="$SERICA_STAGE_DIR"
+
+# Windows 上 NDK 的 CMake 工具链需要 Ninja；SDK 自带的 cmake/ninja 加入 PATH，
+# 避免落到 Visual Studio 生成器。
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    SDK_CMAKE_BIN="$(ls -d "$SDK"/cmake/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+    if [[ -n "$SDK_CMAKE_BIN" ]]; then
+      # PATH 里必须是 MSYS 风格路径，带盘符冒号的路径会被拆坏。
+      export PATH="$(cygpath -u "$SDK_CMAKE_BIN"):$PATH"
+    fi
+    export CMAKE_GENERATOR="${CMAKE_GENERATOR:-Ninja}"
+    ;;
+esac
+
 # 影片软解:FFmpeg 静态库不进仓库,构建 so 前必须已由
 # tools/android/build-ffmpeg.sh 生成(在 Linux/WSL 里跑;Windows 的
 # NDK 只有 clang,没有 make/nasm)。
@@ -148,6 +173,11 @@ if command -v rustup >/dev/null 2>&1; then
     fi
   done
 fi
+
+# rust-cache 恢复的旧 fingerprint 时间可能比 checkout 新，导致子模块 build.rs
+# 改动被 Cargo 误判为 fresh；轻触一下强制重跑 serica-sys 构建脚本（CMake 复
+# 用已有构建目录，增量很快）。
+touch "$REPO_ROOT/yu-emote/crates/serica-sys/build.rs"
 
 for abi in "${ABIS[@]}"; do
   target="$(target_of "$abi")"
@@ -179,8 +209,19 @@ for abi in "${ABIS[@]}"; do
     CPP_SHARED="$TOOLCHAIN/../sysroot/usr/lib/$target/libc++_shared.so"
   fi
   cp "$CPP_SHARED" "$dst/"
+  # Serica 在 Android 上是共享库(公共 C++ API 跨库共享所有权与异常)，
+  # 必须随宿主 so 一起进 jniLibs；serica-sys 构建脚本会先写到该暂存目录。
+  SERICA_SO="$SERICA_STAGE_DIR/$abi/libserica.so"
+  if [[ ! -f "$SERICA_SO" ]]; then
+    echo "错误: 找不到 $abi 的 libserica.so(期望 $SERICA_SO)" >&2
+    exit 2
+  fi
+  cp "$SERICA_SO" "$dst/libserica.so"
   "$TOOLCHAIN/llvm-strip" --strip-unneeded "$dst/libyu_host_android.so"
-  printf '==> %s: %s\n' "$abi" "$(du -h "$dst/libyu_host_android.so" | cut -f1)"
+  "$TOOLCHAIN/llvm-strip" --strip-unneeded "$dst/libserica.so"
+  printf '==> %s: yu_host=%s serica=%s\n' "$abi" \
+    "$(du -h "$dst/libyu_host_android.so" | cut -f1)" \
+    "$(du -h "$dst/libserica.so" | cut -f1)"
 done
 
 if [[ "$SO_ONLY" == "1" ]]; then
